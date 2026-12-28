@@ -1,0 +1,601 @@
+---
+title: "표 5. 거래량 이중차분"
+author: "정승원"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+# ============================================================
+# 완전한 월 기준 거래량 분석: 평균·월별 DID
+#
+# 처치집단: 고리원전 20km 이내 / 통제집단: 25km 이상
+# 20km 초과~25km 미만 제외
+# 사전: 2010-04-01 ~ 2011-02-28 (완전한 11개월)
+# 사후: 2011-04-01 ~ 2012-02-29 (완전한 11개월)
+# 2011년 3월 전체 및 분석기간 양 끝의 부분월 제외
+# 2012년 3월 이후 거래는 포함하지 않음
+#
+# 관측단위: 단지 × 연월 / 종속변수: 월간 거래 건수
+# 거래가 있는 단지·월만 포함하며, 0건인 단지·월은 생성하지 않음
+# 고정효과: 구·군 + 계약월 + 계약연도
+# 표준오차: 아파트 단지별 군집화 / 단지·월에 동일 가중치
+# ============================================================
+
+library(readxl)
+library(dplyr)
+library(fixest)
+source("../R/common.R")
+
+
+# 1. 분석 설정 -----------------------
+
+v5_start <- as.Date("2010-04-01")
+v5_pre_end <- as.Date("2011-02-28")
+v5_event <- as.Date("2011-03-11")
+v5_post_start <- as.Date("2011-04-01")
+v5_end <- as.Date("2012-02-29")
+
+# 월 수 점검·기간 표시·변수 생성에 동일한 기간 목록을 사용
+v5_pre_months <- format(
+  seq(v5_start, as.Date(format(v5_pre_end, "%Y-%m-01")), by = "month"),
+  "%Y-%m"
+)
+v5_post_months <- format(
+  seq(v5_post_start, as.Date(format(v5_end, "%Y-%m-01")), by = "month"),
+  "%Y-%m"
+)
+v5_expected_months <- c(v5_pre_months, v5_post_months)
+stopifnot(
+  length(v5_pre_months) == 11L,
+  length(v5_post_months) == 11L,
+  length(unique(v5_expected_months)) == 22L
+)
+
+v5_path <- data_path
+
+cat("사용한 엑셀 파일:", v5_path, "\n")
+
+v5_raw <- read_excel(
+  v5_path,
+  sheet = "통합자료",
+  range = cell_cols("A:T")
+)
+
+cat("원자료 거래 수:", nrow(v5_raw), "\n")
+
+
+# 2. 필수 변수·숫자형 정리 및 중복 점검 -------------------------
+
+v5_numeric <- c(
+  "dist_km", "price", "exarea_m2", "floor", "built_year",
+  "contract_year", "contract_month", "contract_day"
+)
+
+v5_key <- c(
+  "address", "address_road", "apt_name",
+  "contract_year", "contract_month", "contract_day",
+  "exarea_m2", "floor", "price", "built_year"
+)
+
+v5_required <- unique(
+  c(v5_numeric, v5_key, "district", "apt_id")
+)
+
+v5_missing <- setdiff(v5_required, names(v5_raw))
+
+if (length(v5_missing) > 0L) {
+  stop(
+    "필수 변수 누락: ",
+    paste(v5_missing, collapse = ", ")
+  )
+}
+
+v5_raw <- v5_raw |>
+  mutate(
+    across(
+      all_of(v5_numeric),
+      ~ suppressWarnings(
+        as.numeric(
+          gsub(",", "", trimws(as.character(.x)))
+        )
+      )
+    ),
+    district = trimws(as.character(district)),
+    apt_id = trimws(as.character(apt_id))
+  )
+
+v5_duplicates <- sum(
+  duplicated(as.data.frame(v5_raw[v5_key]))
+)
+
+cat("핵심 거래정보 중복 행:", v5_duplicates, "\n")
+
+stopifnot(v5_duplicates == 0L)
+
+
+# 3. 거래일 기준 표본 제한 및 2011년 3월 제외 --------------------
+
+v5_busan <- c(
+  "중구", "서구", "동구", "영도구",
+  "부산진구", "동래구", "남구", "북구",
+  "해운대구", "사하구", "금정구", "강서구",
+  "연제구", "수영구", "사상구", "기장군"
+)
+
+v5_candidate <- v5_raw |>
+  mutate(
+    contract_date = as.Date(
+      sprintf(
+        "%04d-%02d-%02d",
+        as.integer(contract_year),
+        as.integer(contract_month),
+        as.integer(contract_day)
+      ),
+      format = "%Y-%m-%d"
+    ),
+    year_month = format(contract_date, "%Y-%m"),
+    treat = as.integer(dist_km <= 20),
+    age_tx = contract_year - built_year
+  ) |>
+  filter(
+    district %in% v5_busan,
+    between(contract_date, v5_start, v5_end),
+    is.finite(dist_km),
+    dist_km >= 0,
+    dist_km <= 20 | dist_km >= 25,
+    !is.na(apt_id),
+    apt_id != ""
+  )
+
+v5_transactions <- v5_candidate |>
+  filter(year_month %in% v5_expected_months)
+
+cat(
+  "\n실제 사전 분석기간(11개월):",
+  format(v5_start), "~", format(v5_pre_end), "\n"
+)
+cat(
+  "실제 사후 분석기간(11개월):",
+  format(v5_post_start), "~", format(v5_end), "\n"
+)
+cat("2011년 3월 전체 제외; 2010년·2012년 3월도 범위에서 제외\n")
+cat("기간·지역·거리·ID 제한 후:", nrow(v5_candidate), "\n")
+cat(
+  "2011년 3월 제외 거래 수:",
+  nrow(v5_candidate) - nrow(v5_transactions), "\n"
+)
+cat("집계 대상 거래 수:", nrow(v5_transactions), "\n")
+cat(
+  "통제집단에 포함된 정확히 25km 거래 수:",
+  sum(v5_transactions$dist_km == 25), "\n"
+)
+
+stopifnot(
+  nrow(v5_transactions) > 0L,
+  !any(v5_transactions$year_month == "2011-03"),
+  all(
+    v5_transactions$dist_km[
+      v5_transactions$treat == 1L
+    ] <= 20
+  ),
+  all(
+    v5_transactions$dist_km[
+      v5_transactions$treat == 0L
+    ] >= 25
+  )
+)
+
+
+# 4. 단지 ID의 일관성 확인 -------------------------------------
+
+v5_id_check <- v5_transactions |>
+  group_by(apt_id) |>
+  summarise(
+    n_district = n_distinct(district),
+    n_treat = n_distinct(treat),
+    .groups = "drop"
+  ) |>
+  filter(
+    n_district != 1L |
+      n_treat != 1L
+  )
+
+if (nrow(v5_id_check) > 0L) {
+  print(v5_id_check, n = Inf)
+
+  stop(
+    "동일 apt_id의 지역 또는 처치 여부가 ",
+    "일관되지 않습니다. 단지 ID를 점검하세요."
+  )
+}
+
+
+# 5. 단지·월별 거래량과 통제변수 집계 ---------------------------
+# 거래량은 주택 특성 결측 거래까지 포함해 먼저 계산.
+# 통제변수가 유효하지 않은 단지·월은 집계 후 제외.
+# 경과연수 제곱 평균은 경과연수 평균의 제곱과 구분됨.
+
+v5_monthly_raw <- v5_transactions |>
+  group_by(
+    apt_id, district, treat,
+    contract_year, contract_month
+  ) |>
+  summarise(
+    transactions = n(),
+    first_transaction = min(contract_date),
+    last_transaction = max(contract_date),
+
+    mean_ln_area = if (
+      all(is.finite(exarea_m2) & exarea_m2 > 0)
+    ) {
+      mean(log(exarea_m2))
+    } else {
+      NA_real_
+    },
+
+    mean_floor = if (
+      all(is.finite(floor))
+    ) {
+      mean(floor)
+    } else {
+      NA_real_
+    },
+
+    mean_age = if (
+      all(is.finite(age_tx) & age_tx >= 0)
+    ) {
+      mean(age_tx)
+    } else {
+      NA_real_
+    },
+
+    mean_age_sq = if (
+      all(is.finite(age_tx) & age_tx >= 0)
+    ) {
+      mean(age_tx^2)
+    } else {
+      NA_real_
+    },
+
+    .groups = "drop"
+  ) |>
+  mutate(
+    month_date = as.Date(
+      sprintf(
+        "%04d-%02d-01",
+        as.integer(contract_year),
+        as.integer(contract_month)
+      )
+    ),
+
+    year_month = format(month_date, "%Y-%m"),
+
+    # 2011년 3월이 제외되므로 4월부터 사후
+    post = as.integer(month_date >= v5_post_start),
+
+    did = treat * post,
+
+    # 월 단위 공통 시간추세
+    trend = (
+      12 * (contract_year - 2010) +
+        contract_month - 3
+    ) / 12,
+
+    trend_sq = trend^2,
+    trend_cu = trend^3
+  )
+
+stopifnot(
+  sum(v5_monthly_raw$transactions) ==
+    nrow(v5_transactions)
+)
+
+v5_short <- v5_monthly_raw |>
+  filter(
+    if_all(
+      c(mean_ln_area, mean_floor, mean_age, mean_age_sq),
+      ~ is.finite(.x)
+    )
+  )
+
+cat("집계된 단지·월 수:", nrow(v5_monthly_raw), "\n")
+cat(
+  "통제변수 때문에 제외된 단지·월:",
+  nrow(v5_monthly_raw) - nrow(v5_short), "\n"
+)
+cat("최종 분석 단지·월 수:", nrow(v5_short), "\n")
+
+stopifnot(
+  nrow(v5_short) > 0L,
+  all(v5_short$transactions >= 1L),
+  !any(v5_short$year_month == "2011-03"),
+  !anyDuplicated(
+    as.data.frame(
+      v5_short[
+        c("apt_id", "contract_year", "contract_month")
+      ]
+    )
+  )
+)
+
+
+# 6. 사후 월별 DID 변수 생성 -----------------------------------
+# 1절의 기간 목록 재사용: 2011년 4월~2012년 2월, 총 11개
+# 2012년 3월 교차항은 생성하지 않음
+
+v5_month_terms <- paste0(
+  "did_m",
+  gsub("-", "", v5_post_months)
+)
+
+for (j in seq_along(v5_post_months)) {
+  v5_short[[v5_month_terms[j]]] <-
+    v5_short$did *
+    as.integer(
+      v5_short$year_month == v5_post_months[j]
+    )
+}
+
+stopifnot(
+  all(
+    rowSums(as.data.frame(v5_short[v5_month_terms])) ==
+      v5_short$did
+  )
+)
+
+
+# 7. 표본 요약 및 월별 표본 확인 -------------------------------
+
+v5_summary <- v5_short |>
+  mutate(
+    group = if_else(
+      treat == 1L,
+      "처치: 20km 이내",
+      "통제: 25km 이상"
+    ),
+    period = if_else(
+      post == 0L,
+      "사고 이전",
+      "사고 이후"
+    )
+  ) |>
+  group_by(group, period) |>
+  summarise(
+    apartments = n_distinct(apt_id),
+    apartment_months = n(),
+    total_transactions = sum(transactions),
+    mean_transactions = mean(transactions),
+    first_transaction = min(first_transaction),
+    last_transaction = max(last_transaction),
+    .groups = "drop"
+  )
+
+print(v5_summary, n = Inf, width = Inf)
+
+v5_cells <- with(
+  v5_short,
+  table(
+    treat = factor(treat, levels = 0:1),
+    post = factor(post, levels = 0:1)
+  )
+)
+
+print(v5_cells)
+stopifnot(all(v5_cells > 0L))
+
+v5_monthly_sample <- v5_short |>
+  group_by(year_month, post, treat) |>
+  summarise(
+    apartment_months = n(),
+    total_transactions = sum(transactions),
+    mean_transactions = mean(transactions),
+    .groups = "drop"
+  ) |>
+  arrange(year_month, treat)
+
+print(v5_monthly_sample, n = Inf)
+
+# 모형에 남은 월이 사전·사후 각 11개월인지 점검
+stopifnot(
+  setequal(unique(v5_short$year_month), v5_expected_months),
+  setequal(unique(v5_short$year_month[v5_short$post == 0L]), v5_pre_months),
+  setequal(unique(v5_short$year_month[v5_short$post == 1L]), v5_post_months),
+  !any(c("2010-03", "2011-03", "2012-03") %in% v5_short$year_month),
+  length(v5_month_terms) == 11L
+)
+
+for (ym in v5_expected_months) {
+  for (g in 0:1) {
+    if (!any(
+      v5_short$year_month == ym &
+        v5_short$treat == g
+    )) {
+      stop(
+        "월별 표본 부족: ",
+        ym, ", treat = ", g
+      )
+    }
+  }
+}
+
+
+# 8. 평균·월별 DID 회귀식 --------------------------------------
+# 월 단위 선형 시간추세는 월·연도 고정효과에 흡수되어 제외.
+# 시간추세 제곱·세제곱은 포함.
+# 단지 고정효과나 연월 고정효과를 적용한 모형은 아님.
+# treat가 구·군 고정효과에 흡수되면 자동 제외될 수 있음.
+
+v5_formula_avg <- transactions ~
+  treat + post + did +
+  mean_ln_area + mean_floor +
+  mean_age + mean_age_sq +
+  trend_sq + trend_cu |
+  district + contract_month + contract_year
+
+v5_formula_month <- as.formula(
+  paste0(
+    "transactions ~ treat + post + ",
+    paste(v5_month_terms, collapse = " + "),
+    " + mean_ln_area + mean_floor",
+    " + mean_age + mean_age_sq",
+    " + trend_sq + trend_cu",
+    " | district + contract_month + contract_year"
+  )
+)
+
+
+# 9. 두 모형 추정 ----------------------------------------------
+# 단지·월마다 동일한 가중치를 부여
+# 거래량으로 다시 가중하지 않음
+
+v5_models <- list(
+  short_avg = feols(
+    v5_formula_avg,
+    data = v5_short,
+    vcov = ~apt_id
+  ),
+
+  short_month = feols(
+    v5_formula_month,
+    data = v5_short,
+    vcov = ~apt_id
+  )
+)
+
+
+# 10. 결과표 ---------------------------------------------------
+
+v5_month_labels <- v5_post_months
+
+v5_dict <- c(
+  treat = "처치집단: 20km 이내",
+  post = "사고 이후",
+  did = "처치집단 × 사고 이후",
+  mean_ln_area = "거래주택 로그면적 평균",
+  mean_floor = "거래주택 층수 평균",
+  mean_age = "거래주택 경과연수 평균",
+  mean_age_sq = "거래주택 경과연수 제곱 평균",
+  trend_sq = "시간추세 제곱",
+  trend_cu = "시간추세 세제곱",
+  district = "구·군",
+  contract_month = "계약월",
+  contract_year = "계약연도",
+
+  setNames(
+    paste0("처치집단 × 사고 이후 × ", v5_month_labels),
+    v5_month_terms
+  )
+)
+
+print(
+  etable(
+    v5_models$short_avg,
+    v5_models$short_month,
+
+    headers = c(
+      "사전·사후 각 11개월: 평균 거래량 DID",
+      "사전·사후 각 11개월: 월별 거래량 DID"
+    ),
+
+    dict = v5_dict,
+
+    signif.code = c(
+      "***" = 0.01,
+      "**" = 0.05,
+      "*" = 0.10
+    )
+  )
+)
+
+
+# 11. 핵심 계수와 95% 신뢰구간 ---------------------------------
+# 거래건수 원값에 대한 OLS이므로 지수화하지 않음.
+# 계수는 처치집단의 상대적인 거래건수 변화.
+# 모든 분석 월은 완전한 월이며, 계수 단위는 단지·월당 거래 건수임.
+
+v5_extract <- function(model, label, terms, periods) {
+
+  stopifnot(length(terms) == length(periods))
+
+  missing_terms <- setdiff(terms, names(coef(model)))
+
+  if (length(missing_terms) > 0L) {
+    stop(
+      "추정되지 않은 DID 항: ",
+      paste(missing_terms, collapse = ", ")
+    )
+  }
+
+  ct <- coeftable(model)
+  ci <- confint(model, parm = terms, level = 0.95)
+
+  data.frame(
+    model = label,
+    period = periods,
+    term = terms,
+    apartment_months = nobs(model),
+    effect_transactions = unname(coef(model)[terms]),
+    std_error = unname(ct[terms, 2]),
+    p_value = unname(ct[terms, 4]),
+    lower_95 = unname(ci[terms, 1]),
+    upper_95 = unname(ci[terms, 2]),
+    row.names = NULL
+  )
+}
+
+v5_results <- bind_rows(
+  v5_extract(
+    v5_models$short_avg,
+    "단기 평균 거래량 DID",
+    "did",
+    paste(format(v5_post_start), format(v5_end), sep = "~")
+  ),
+
+  v5_extract(
+    v5_models$short_month,
+    "월별 거래량 DID",
+    v5_month_terms,
+    v5_month_labels
+  )
+)
+
+print(v5_results, row.names = FALSE)
+
+
+# 12. 자동 제외 변수와 표본 수 확인 -----------------------------
+
+cat("\n자동 제외된 변수:\n")
+
+print(
+  lapply(
+    v5_models,
+    function(m) m$collin.var
+  )
+)
+
+print(
+  data.frame(
+    model = names(v5_models),
+    apartment_months = sapply(v5_models, nobs)
+  ),
+  row.names = FALSE
+)
+
+stopifnot(
+  nobs(v5_models$short_avg) == nrow(v5_short),
+  nobs(v5_models$short_month) == nrow(v5_short)
+)
+
+# 결과 재사용 및 저장 ------------------------------------------
+v5_output_dir <- output_dir
+write.csv(v5_results,
+          file.path(v5_output_dir, "transaction_volume_full_months_results.csv"),
+          row.names = FALSE, fileEncoding = "UTF-8")
+write.csv(v5_summary,
+          file.path(v5_output_dir, "transaction_volume_full_months_sample.csv"),
+          row.names = FALSE, fileEncoding = "UTF-8")
+```

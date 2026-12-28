@@ -1,0 +1,315 @@
+---
+title: "그림 4, 표 4. 3차 시간다항식으로 본 최대 하락과 회복 시점"
+author: "정승원"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(readxl)
+library(dplyr)
+library(fixest)
+library(ggplot2)
+source("../R/common.R")
+
+# 1. 원자료 불러오기 -------------------------------------------
+
+tn_file <- data_path
+
+tn_raw <- read_excel(
+  tn_file,
+  sheet = "통합자료",
+  range = cell_cols("A:T")
+)
+
+tn_numeric <- c(
+  "dist_km", "exarea_m2", "price", "floor", "built_year",
+  "contract_year", "contract_month", "contract_day"
+)
+
+tn_key <- c(
+  "address", "address_road", "apt_name",
+  "contract_year", "contract_month", "contract_day",
+  "exarea_m2", "floor", "price", "built_year"
+)
+
+tn_required <- unique(c(tn_numeric, tn_key, "district", "apt_id"))
+tn_missing <- setdiff(tn_required, names(tn_raw))
+
+if (length(tn_missing) > 0L) {
+  stop("필수 변수 누락: ", paste(tn_missing, collapse = ", "))
+}
+
+tn_raw <- tn_raw |>
+  mutate(
+    across(
+      all_of(tn_numeric),
+      ~ suppressWarnings(as.numeric(gsub(",", "", as.character(.x))))
+    ),
+    district = trimws(as.character(district)),
+    apt_id = trimws(as.character(apt_id))
+  )
+
+tn_duplicates <- sum(duplicated(as.data.frame(tn_raw[tn_key])))
+cat("원자료 거래 수:", nrow(tn_raw), "\n")
+cat("핵심 거래정보 중복 행:", tn_duplicates, "\n")
+
+if (tn_duplicates > 0L) {
+  stop("중복 거래가 발견되었습니다. 중복 기준과 해당 행을 확인하세요.")
+}
+
+# 2. 분석 기간과 거리 집단 설정 --------------------------------
+
+tn_pre_start <- as.Date("2010-03-11")
+tn_pre_end <- as.Date("2011-03-10")
+tn_event <- as.Date("2011-03-11")
+tn_post_end <- as.Date("2012-03-10")
+
+tn_horizon <- as.integer(tn_post_end - tn_event)
+tn_days_per_year <- 365
+
+tn_busan <- c(
+  "중구", "서구", "동구", "영도구", "부산진구",
+  "동래구", "남구", "북구", "해운대구", "사하구",
+  "금정구", "강서구", "연제구", "수영구", "사상구", "기장군"
+)
+
+tn_sample <- tn_raw |>
+  mutate(
+    contract_date = as.Date(
+      sprintf(
+        "%04d-%02d-%02d",
+        as.integer(contract_year),
+        as.integer(contract_month),
+        as.integer(contract_day)
+      ),
+      format = "%Y-%m-%d"
+    ),
+    relative_day = as.integer(contract_date - tn_event)
+  ) |>
+  filter(
+    district %in% tn_busan,
+    between(contract_date, tn_pre_start, tn_post_end),
+    is.finite(dist_km), dist_km >= 0,
+    dist_km <= 20 | dist_km >= 25
+  )
+
+tn_data <- tn_sample |>
+  filter(
+    is.finite(price), price > 0,
+    is.finite(exarea_m2), exarea_m2 > 0,
+    is.finite(floor),
+    is.finite(built_year), built_year > 0,
+    built_year <= contract_year,
+    !is.na(apt_id), apt_id != ""
+  ) |>
+  mutate(
+    ln_price = log(price),
+    ln_area = log(exarea_m2),
+    building_age = contract_year - built_year,
+    building_age2 = building_age^2,
+    treat = as.integer(dist_km <= 20),
+    post = as.integer(contract_date >= tn_event),
+
+    # 사고 전과 사고 당일에는 경과시간이 0.
+    time = pmax(relative_day, 0) / tn_days_per_year,
+    time2 = time^2,
+    time3 = time^3,
+    treat_time = treat * time,
+    treat_time2 = treat * time2,
+    treat_time3 = treat * time3,
+
+    group = if_else(treat == 1L, "처치: 20km 이내", "통제: 25km 이상"),
+    period = if_else(post == 1L, "사고 이후", "사고 이전")
+  )
+
+cat("사고 이전:", format(tn_pre_start), "~", format(tn_pre_end), "\n")
+cat("사고 이후:", format(tn_event), "~", format(tn_post_end), "\n")
+cat("기간·지역·거리 제한 후:", nrow(tn_sample), "\n")
+cat("최종 분석 거래 수:", nrow(tn_data), "\n")
+cat("변수 유효성 조건으로 제외:", nrow(tn_sample) - nrow(tn_data), "\n")
+
+tn_counts <- with(
+  tn_data,
+  table(
+    treat = factor(treat, levels = 0:1),
+    post = factor(post, levels = 0:1)
+  )
+)
+
+print(tn_counts)
+stopifnot(all(tn_counts > 0L))
+
+cat("\n2011년 3월 거래 수: 집단별·사고 전후별\n")
+print(
+  tn_data |>
+    filter(between(contract_date, as.Date("2011-03-01"), as.Date("2011-03-31"))) |>
+    count(group, period, name = "transactions")
+)
+
+# 3. Tanaka식 3차 다항식 회귀 ---------------------------------
+
+tn_model <- feols(
+  ln_price ~
+    treat + time + time2 + time3 +
+    treat_time + treat_time2 + treat_time3 +
+    ln_area + floor + building_age + building_age2 |
+    contract_month + contract_year + district,
+  data = tn_data,
+  vcov = ~apt_id
+)
+
+print(etable(
+  tn_model,
+  headers = "사고 전후 1년: 2011년 3월 포함",
+  dict = c(
+    treat = "처치: 20km 이내",
+    time = "사고 이후 시간",
+    time2 = "사고 이후 시간 제곱",
+    time3 = "사고 이후 시간 세제곱",
+    treat_time = "처치 × 시간",
+    treat_time2 = "처치 × 시간 제곱",
+    treat_time3 = "처치 × 시간 세제곱",
+    ln_area = "로그 전용면적",
+    floor = "층수",
+    building_age = "건물 경과연수",
+    building_age2 = "건물 경과연수 제곱",
+    contract_month = "계약월",
+    contract_year = "계약연도",
+    district = "구·군"
+  )
+))
+
+# 4. 경과일별 효과와 95% 점별 신뢰구간 -------------------------
+
+tn_terms <- c("treat_time", "treat_time2", "treat_time3")
+stopifnot(all(tn_terms %in% names(coef(tn_model))))
+
+tn_b <- unname(coef(tn_model)[tn_terms])
+tn_v <- vcov(tn_model)[tn_terms, tn_terms, drop = FALSE]
+tn_df <- degrees_freedom(tn_model, type = "t", vcov = ~apt_id)
+tn_critical <- qt(0.975, df = tn_df)
+
+tn_effect <- function(day) {
+  tt <- day / tn_days_per_year
+  design <- cbind(tt, tt^2, tt^3)
+  estimate <- as.vector(design %*% tn_b)
+  se <- sqrt(pmax(rowSums((design %*% tn_v) * design), 0))
+
+  data.frame(
+    day = day,
+    log_effect = estimate,
+    std_error = se,
+    effect_pct = 100 * expm1(estimate),
+    lower_95_pct = 100 * expm1(estimate - tn_critical * se),
+    upper_95_pct = 100 * expm1(estimate + tn_critical * se)
+  )
+}
+
+tn_curve <- tn_effect(0:tn_horizon)
+tn_selected_days <- c(0, 30, 90, 180, 270, tn_horizon)
+
+cat("\n주요 시점별 가격효과\n")
+print(tn_effect(tn_selected_days), row.names = FALSE)
+
+# 5. Tanaka 표 2 형태의 요약 ----------------------------------
+
+tn_real_roots <- function(coefficients) {
+  while (length(coefficients) > 1L && tail(coefficients, 1L) == 0) {
+    coefficients <- head(coefficients, -1L)
+  }
+
+  if (length(coefficients) <= 1L) {
+    return(numeric(0))
+  }
+
+  roots <- polyroot(coefficients)
+  Re(roots[abs(Im(roots)) < 1e-7])
+}
+
+tn_turning_points <- tn_real_roots(c(tn_b[1], 2 * tn_b[2], 3 * tn_b[3]))
+
+# 도함수가 0이고 2차 도함수가 양수인 내부 최저점
+tn_min_candidates <- tn_turning_points[
+  tn_turning_points > 0 &
+    tn_turning_points < tn_horizon / tn_days_per_year &
+    2 * tn_b[2] + 6 * tn_b[3] * tn_turning_points > 0
+]
+
+tn_table2 <- data.frame(
+  maximum_effect = NA_real_,
+  p_value_one_sided_pointwise = NA_real_,
+  impact_pct = NA_real_,
+  maximum_effect_day = NA_real_,
+  zero_effect_day = NA_real_,
+  observations = nobs(tn_model)
+)
+
+if (length(tn_min_candidates) > 0L) {
+  tn_candidates <- tn_effect(tn_days_per_year * tn_min_candidates)
+  tn_peak <- tn_candidates[which.min(tn_candidates$log_effect), ]
+
+  if (tn_peak$log_effect < 0) {
+    tn_table2$maximum_effect <- tn_peak$log_effect
+    tn_table2$impact_pct <- tn_peak$effect_pct
+    tn_table2$maximum_effect_day <- tn_peak$day
+    tn_table2$p_value_one_sided_pointwise <- pt(
+      tn_peak$log_effect / tn_peak$std_error,
+      df = tn_df
+    )
+
+    # 최저점 이후 표본 기간 안에서 0을 상향 통과하는 첫 시점
+    tn_zero_roots <- tn_real_roots(tn_b)
+    tn_return_roots <- tn_zero_roots[
+      tn_zero_roots > tn_peak$day / tn_days_per_year &
+        tn_zero_roots <= tn_horizon / tn_days_per_year &
+        tn_b[1] + 2 * tn_b[2] * tn_zero_roots +
+          3 * tn_b[3] * tn_zero_roots^2 > 0
+    ]
+
+    if (length(tn_return_roots) > 0L) {
+      tn_table2$zero_effect_day <- tn_days_per_year * min(tn_return_roots)
+    }
+  }
+}
+
+cat("\nTable 2 형태의 요약 결과\n")
+print(tn_table2, row.names = FALSE)
+
+tn_observed_min <- tn_curve |>
+  slice_min(log_effect, n = 1, with_ties = FALSE) |>
+  mutate(boundary = day == 0 | day == tn_horizon)
+
+cat("\n끝점을 포함한 전체 일별 추정치의 최솟값\n")
+print(tn_observed_min, row.names = FALSE)
+
+# 6. 사고 이후 가격효과 그래프 --------------------------------
+
+tn_plot <- ggplot(tn_curve, aes(x = day, y = effect_pct)) +
+  geom_ribbon(
+    aes(ymin = lower_95_pct, ymax = upper_95_pct),
+    fill = "#2F6594", alpha = 0.18
+  ) +
+  geom_line(color = "#2F6594", linewidth = 0.9) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+  scale_x_continuous(breaks = tn_selected_days) +
+  labs(
+    title = "후쿠시마 원전사고 이후 1년간 상대적 아파트 가격효과",
+    subtitle = "처치 20km 이내 / 통제 25km 이상 / 2011년 3월 포함",
+    x = "2011년 3월 11일 이후 경과일수",
+    y = "추정 상대적 가격효과(%)",
+    caption = paste(
+      "계약월·계약연도·구군 고정효과, 아파트 단지 수준 군집 표준오차.",
+      "음영은 95% 점별 신뢰구간."
+    )
+  ) +
+  theme_minimal(base_size = 12)
+
+print(tn_plot)
+
+ggsave(file.path(figure_dir, "fig4_dynamic_effect.png"),
+       tn_plot, width = 9, height = 6, dpi = 200)
+```

@@ -1,0 +1,115 @@
+---
+title: "부록 C. 분석기간 확장 및 사전추세 검정"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# 자료 준비
+```{r prep}
+source("../R/common.R")
+
+raw <- read_trades()
+```
+
+# 1. 창별 이벤트 스터디
+```{r es}
+# ============================================================
+# 부록 C 표
+# 1년 창: 2010-03-11 ~ 2012-03-10  (사전 계수 11개)
+# 2년 창: 2009-03-11 ~ 2013-03-10  (사전 계수 23개)
+# 전체 기간: 2008-01-01 ~ 2014-12-31 (사전 계수 37개)
+# 기준월: 2011년 2월 (event_month = -1), 2011년 3월 제외
+# 시간추세 기준일: 각 창의 시작일
+# ============================================================
+
+fit_es <- function(data) {
+  feols(
+    ln_price ~ treat + post + i(event_month, treat, ref = -1) +
+      ln_area + floor + age + age_sq + trend + trend_sq + trend_cu |
+      district + contract_month + contract_year,
+    data = data, vcov = ~ apt_id
+  )
+}
+
+windows <- list(
+  "1년"     = c("2010-03-11", "2012-03-10"),
+  "2년"     = c("2009-03-11", "2013-03-10"),
+  "전체 기간" = c("2008-01-01", "2014-12-31")
+)
+
+es_data <- lapply(windows, function(w) {
+  make_sample(raw, as.Date(w[1]), as.Date(w[2])) |>
+    keep_groups() |>
+    filter(event_month != 0L)
+})
+
+es_models <- lapply(es_data, fit_es)
+
+# 기대 관측치: 61,991 / 125,128 / 220,985
+print(sapply(es_models, nobs))
+```
+
+# 2. 사전 계수 공동검정
+```{r pretest}
+# 전체 사전 계수: event_month <= -2 전부
+# 최근 1년: event_month -12 ~ -2 (같은 모형 안에서)
+pre_all    <- "^event_month::-[0-9]+:treat$"
+pre_recent <- "^event_month::-([2-9]|1[0-2]):treat$"
+
+pretest_row <- function(model, label) {
+  a <- wald(model, keep = pre_all, print = FALSE)
+  r <- wald(model, keep = pre_recent, print = FALSE)
+  data.frame(
+    window = label,
+    N = nobs(model),
+    pre_coefs = a$df1,
+    F_all = round(a$stat, 3), df2 = a$df2, p_all = signif(a$p, 3),
+    F_recent1y = round(r$stat, 3), p_recent1y = signif(r$p, 3)
+  )
+}
+
+pretest_tab <- bind_rows(lapply(names(es_models), function(nm) {
+  pretest_row(es_models[[nm]], nm)
+}))
+
+print(pretest_tab, row.names = FALSE)
+```
+
+# 3. 2012년 8월 계수 (2년·전체 기간 모형)
+```{r aug2012}
+# 2012년 8월: event_month = 12 * (2012 - 2011) + (8 - 3) = 17
+aug_term <- "event_month::17:treat"
+
+print(bind_rows(lapply(c("2년", "전체 기간"), function(nm) {
+  ct <- coeftable(es_models[[nm]])
+  data.frame(
+    window = nm,
+    effect_pct = round(100 * expm1(ct[aug_term, 1]), 2),
+    p_value = signif(ct[aug_term, 4], 3)
+  )
+})), row.names = FALSE)
+```
+
+# 4. 월별 계수 전체 (참고)
+```{r coefs}
+es_coefs <- function(model, label) {
+  ct <- coeftable(model)
+  terms <- grep("^event_month::", rownames(ct), value = TRUE)
+  data.frame(
+    window = label,
+    event_month = as.integer(sub("^event_month::(-?[0-9]+):treat$", "\\1", terms)),
+    effect_pct = round(100 * expm1(ct[terms, 1]), 2),
+    p_value = round(ct[terms, 4], 4),
+    row.names = NULL
+  ) |>
+    arrange(event_month)
+}
+
+for (nm in names(es_models)) {
+  cat("\n====", nm, "====\n")
+  print(es_coefs(es_models[[nm]], nm), row.names = FALSE)
+}
+```

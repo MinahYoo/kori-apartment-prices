@@ -1,0 +1,433 @@
+---
+title: "표 3. 평균·월별 이중차분"
+author: "정승원"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+# ============================================================
+# 사고 전후 1년 평균·월별 DID
+#
+# 처치집단: 고리원전 20km 이내
+# 통제집단: 고리원전 25km 이상
+# 제외지역: 20km 초과~25km 미만
+#
+# 사고 이전: 2010-03-11 ~ 2011-03-10
+# 사고 이후: 2011-03-11 ~ 2012-03-10
+# 2011년 3월 포함
+#
+# 고정효과: 구·군 + 계약월 + 계약연도
+# 표준오차: 아파트 단지별 군집화
+# ============================================================
+
+library(readxl)
+library(dplyr)
+library(fixest)
+source("../R/common.R")
+
+
+# 1. 자료 불러오기 -------------------------------
+
+t4_path <- data_path
+cat("사용한 엑셀 파일:", t4_path, "\n")
+
+t4_raw <- read_excel(
+  t4_path,
+  sheet = "통합자료",
+  range = cell_cols("A:T")
+)
+
+
+# 2. 필수 변수·숫자형 정리 및 중복 점검 -------------------------
+
+t4_numeric <- c(
+  "dist_km", "price", "exarea_m2", "floor", "built_year",
+  "contract_year", "contract_month", "contract_day"
+)
+
+t4_key <- c(
+  "address", "address_road", "apt_name",
+  "contract_year", "contract_month", "contract_day",
+  "exarea_m2", "floor", "price", "built_year"
+)
+
+t4_required <- unique(c(t4_numeric, t4_key, "district", "apt_id"))
+t4_missing <- setdiff(t4_required, names(t4_raw))
+
+if (length(t4_missing) > 0L) {
+  stop("필수 변수 누락: ", paste(t4_missing, collapse = ", "))
+}
+
+t4_raw <- t4_raw |>
+  mutate(
+    across(
+      all_of(t4_numeric),
+      ~ suppressWarnings(
+        as.numeric(gsub(",", "", as.character(.x)))
+      )
+    ),
+    district = trimws(as.character(district)),
+    apt_id = trimws(as.character(apt_id))
+  )
+
+t4_duplicates <- sum(
+  duplicated(as.data.frame(t4_raw[t4_key]))
+)
+
+cat("원자료 거래 수:", nrow(t4_raw), "\n")
+cat("핵심 거래정보 중복 행:", t4_duplicates, "\n")
+
+stopifnot(t4_duplicates == 0L)
+
+
+# 3. 사고 전후 1년 분석 표본 구성 ------------------------------
+
+t4_start <- as.Date("2010-03-11")
+t4_event <- as.Date("2011-03-11")
+t4_end <- as.Date("2012-03-10")
+
+t4_busan <- c(
+  "중구", "서구", "동구", "영도구",
+  "부산진구", "동래구", "남구", "북구",
+  "해운대구", "사하구", "금정구", "강서구",
+  "연제구", "수영구", "사상구", "기장군"
+)
+
+t4_candidate <- t4_raw |>
+  mutate(
+    contract_date = as.Date(
+      sprintf(
+        "%04d-%02d-%02d",
+        as.integer(contract_year),
+        as.integer(contract_month),
+        as.integer(contract_day)
+      ),
+      format = "%Y-%m-%d"
+    ),
+    age = contract_year - built_year
+  ) |>
+  filter(
+    district %in% t4_busan,
+    between(contract_date, t4_start, t4_end),
+    is.finite(dist_km),
+    dist_km >= 0,
+    dist_km <= 20 | dist_km >= 25
+  )
+
+t4_25_data <- t4_candidate |>
+  filter(
+    is.finite(price), price > 0,
+    is.finite(exarea_m2), exarea_m2 > 0,
+    is.finite(floor),
+    is.finite(age), age >= 0,
+    !is.na(apt_id), apt_id != ""
+  ) |>
+  mutate(
+    year_month = format(contract_date, "%Y-%m"),
+    treat = as.integer(dist_km <= 20),
+    post = as.integer(contract_date >= t4_event),
+    did = treat * post,
+    ln_price = log(price),
+    ln_area = log(exarea_m2),
+    age_sq = age^2,
+    trend = as.numeric(contract_date - t4_start) / 365.25,
+    trend_sq = trend^2,
+    trend_cu = trend^3
+  )
+
+cat(
+  "사고 이전:",
+  format(t4_start), "~", format(t4_event - 1L), "\n"
+)
+cat(
+  "사고 이후:",
+  format(t4_event), "~", format(t4_end), "\n"
+)
+cat("기간·지역·거리 제한 후:", nrow(t4_candidate), "\n")
+cat(
+  "유효성 점검으로 제외:",
+  nrow(t4_candidate) - nrow(t4_25_data), "\n"
+)
+cat("최종 분석 거래 수:", nrow(t4_25_data), "\n")
+cat(
+  "통제집단에 포함된 정확히 25km 거래 수:",
+  sum(t4_25_data$dist_km == 25), "\n"
+)
+
+stopifnot(
+  nrow(t4_25_data) > 0L,
+  all(t4_25_data$dist_km[t4_25_data$treat == 1L] <= 20),
+  all(t4_25_data$dist_km[t4_25_data$treat == 0L] >= 25)
+)
+
+
+# 4. 표본 구성 확인 -------------------------------------------
+
+t4_25_summary <- t4_25_data |>
+  mutate(
+    group = if_else(
+      treat == 1L,
+      "처치: 20km 이내",
+      "통제: 25km 이상"
+    ),
+    period = if_else(
+      post == 0L,
+      "사고 이전",
+      "사고 이후"
+    )
+  ) |>
+  group_by(group, period) |>
+  summarise(
+    transactions = n(),
+    apartments = n_distinct(apt_id),
+    mean_price = mean(price),
+    mean_area = mean(exarea_m2),
+    mean_age = mean(age),
+    min_distance = min(dist_km),
+    max_distance = max(dist_km),
+    .groups = "drop"
+  )
+
+print(t4_25_summary, n = Inf, width = Inf)
+
+print(
+  count(t4_25_data, district, treat, name = "transactions"),
+  n = Inf
+)
+
+t4_25_cells <- with(
+  t4_25_data,
+  table(
+    treat = factor(treat, levels = 0:1),
+    post = factor(post, levels = 0:1)
+  )
+)
+
+print(t4_25_cells)
+stopifnot(all(t4_25_cells > 0L))
+
+
+# 5. 사고 이후 월별 DID 항 생성 -------------------------------
+# 2011년 3월 항: 3월 11~31일
+# 2012년 3월 항: 3월 1~10일
+
+t4_post_months <- format(
+  seq(
+    as.Date(format(t4_event, "%Y-%m-01")),
+    as.Date(format(t4_end, "%Y-%m-01")),
+    by = "month"
+  ),
+  "%Y-%m"
+)
+
+t4_month_terms <- paste0(
+  "did_m",
+  gsub("-", "", t4_post_months)
+)
+
+for (j in seq_along(t4_post_months)) {
+  ym <- t4_post_months[[j]]
+
+  in_post_month <-
+    t4_25_data$post == 1L &
+    t4_25_data$year_month == ym
+
+  if (!all(0:1 %in% t4_25_data$treat[in_post_month])) {
+    stop("사고 이후 처치 또는 통제 거래가 없는 월: ", ym)
+  }
+
+  t4_25_data[[t4_month_terms[[j]]]] <- as.integer(
+    t4_25_data$treat == 1L & in_post_month
+  )
+}
+
+stopifnot(
+  all(
+    rowSums(as.data.frame(t4_25_data[t4_month_terms])) ==
+      t4_25_data$did
+  )
+)
+
+t4_25_monthly_sample <- t4_25_data |>
+  count(year_month, post, treat, name = "transactions") |>
+  arrange(year_month, post, treat)
+
+print(t4_25_monthly_sample, n = Inf)
+
+
+# 6. 평균·월별 DID 추정 ---------------------------------------
+# treat가 구·군 고정효과에 흡수되면 단독항 제외
+
+t4_make_formula <- function(data, effect_terms) {
+
+  district_check <- data |>
+    group_by(district) |>
+    summarise(
+      n_treat_values = n_distinct(treat),
+      .groups = "drop"
+    )
+
+  treat_absorbed <- all(
+    district_check$n_treat_values == 1L
+  )
+
+  terms <- c(
+    if (!treat_absorbed) "treat",
+    "post",
+    effect_terms,
+    "ln_area", "floor", "age", "age_sq",
+    "trend", "trend_sq", "trend_cu"
+  )
+
+  as.formula(
+    paste0(
+      "ln_price ~ ",
+      paste(terms, collapse = " + "),
+      " | district + contract_month + contract_year"
+    )
+  )
+}
+
+t4_25_avg <- feols(
+  t4_make_formula(t4_25_data, "did"),
+  data = t4_25_data,
+  vcov = ~apt_id
+)
+
+t4_25_monthly <- feols(
+  t4_make_formula(t4_25_data, t4_month_terms),
+  data = t4_25_data,
+  vcov = ~apt_id
+)
+
+stopifnot(
+  nobs(t4_25_avg) == nrow(t4_25_data),
+  nobs(t4_25_monthly) == nrow(t4_25_data)
+)
+
+
+# 7. 회귀표 ---------------------------------------------------
+
+t4_period_labels <- t4_post_months
+
+t4_period_labels[1L] <- "2011-03-11~2011-03-31"
+
+t4_period_labels[length(t4_period_labels)] <-
+  "2012-03-01~2012-03-10"
+
+t4_dict <- c(
+  treat = "처치: 20km 이내",
+  post = "사고 이후",
+  did = "처치 × 사고 이후",
+  ln_area = "로그 전용면적",
+  floor = "층수",
+  age = "경과연수",
+  age_sq = "경과연수 제곱",
+  trend = "시간추세",
+  trend_sq = "시간추세 제곱",
+  trend_cu = "시간추세 세제곱",
+  district = "구·군",
+  contract_month = "계약월",
+  contract_year = "계약연도",
+  setNames(
+    paste0("처치 × ", t4_period_labels),
+    t4_month_terms
+  )
+)
+
+print(
+  etable(
+    t4_25_avg,
+    t4_25_monthly,
+    headers = c(
+      "통제 25km 이상: 단기 평균",
+      "통제 25km 이상: 사후 월별"
+    ),
+    dict = t4_dict,
+    signif.code = c(
+      "***" = 0.01,
+      "**" = 0.05,
+      "*" = 0.10
+    )
+  )
+)
+
+
+# 8. 가격효과(%)와 95% 신뢰구간 -------------------------------
+
+t4_extract <- function(model, label, terms, periods) {
+
+  stopifnot(length(terms) == length(periods))
+
+  missing_terms <- setdiff(terms, names(coef(model)))
+
+  if (length(missing_terms) > 0L) {
+    stop(
+      "추정되지 않은 DID 항: ",
+      paste(missing_terms, collapse = ", ")
+    )
+  }
+
+  ct <- coeftable(model)
+  ci <- confint(model, parm = terms, level = 0.95)
+  beta <- unname(coef(model)[terms])
+
+  data.frame(
+    model = label,
+    period = periods,
+    observations = nobs(model),
+    coefficient = beta,
+    std_error = unname(ct[terms, 2]),
+    p_value = unname(ct[terms, 4]),
+    effect_pct = 100 * expm1(beta),
+    lower_95_pct = 100 * expm1(ci[terms, 1]),
+    upper_95_pct = 100 * expm1(ci[terms, 2]),
+    row.names = NULL
+  )
+}
+
+t4_post_label <- paste(t4_event, t4_end, sep = "~")
+
+t4_25_results <- bind_rows(
+  t4_extract(
+    t4_25_avg,
+    "단기 평균 DID",
+    "did",
+    t4_post_label
+  ),
+  t4_extract(
+    t4_25_monthly,
+    "월별 DID",
+    t4_month_terms,
+    t4_period_labels
+  )
+)
+
+cat("\n25km 이상 통제: 평균·월별 가격효과\n")
+print(t4_25_results, row.names = FALSE)
+
+
+# 9. 자동 제외 변수와 관측치 확인 ------------------------------
+
+print(
+  list(
+    average = t4_25_avg$collin.var,
+    monthly = t4_25_monthly$collin.var
+  )
+)
+
+print(
+  data.frame(
+    model = c("단기 평균 DID", "월별 DID"),
+    observations = c(
+      nobs(t4_25_avg),
+      nobs(t4_25_monthly)
+    )
+  ),
+  row.names = FALSE
+)
+```

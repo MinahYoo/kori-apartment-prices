@@ -1,0 +1,8 @@
+data/*
+!data/README.md
+outputs/
+*.html
+.Rproj.user/
+.Rhistory
+.RData
+.DS_Store

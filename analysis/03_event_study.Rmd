@@ -1,0 +1,530 @@
+---
+title: "그림 3, 표 2. 이벤트스터디와 사전추세 공동검정"
+author: "정승원"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+# ============================================================
+# 평행추세 진단: 월별 이벤트 스터디
+#
+# 처치집단: 고리원전 20km 이내
+# 통제집단: 고리원전 25km 이상
+# 제외지역: 20km 초과~25km 미만
+#
+# 설정한 분석기간:
+# 사고 이전: 2010-03-11 ~ 2011-03-10
+# 사고 이후: 2011-03-11 ~ 2012-03-10
+#
+# 위 기간에서 2011년 3월 전체 제외
+# 실제 사용 기간:
+# 사고 이전: 2010-03-11 ~ 2011-02-28
+# 사고 이후: 2011-04-01 ~ 2012-03-10
+#
+# 기준월: 2011년 2월
+# 고정효과: 구·군 + 계약월 + 계약연도
+# 통제변수: 로그 전용면적, 층수, 경과연수 및 제곱,
+#           공통 3차 시간추세
+# 표준오차: 아파트 단지별 군집화
+# ============================================================
+
+library(readxl)
+library(dplyr)
+library(fixest)
+library(ggplot2)
+source("../R/common.R")
+
+
+# 1. 파일과 분석기간 설정 -------------------------------------
+
+pt_path <- data_path
+
+pt_start <- as.Date("2010-03-11")
+pt_event <- as.Date("2011-03-11")
+pt_end <- as.Date("2012-03-10")
+
+pt_busan <- c(
+  "중구", "서구", "동구", "영도구",
+  "부산진구", "동래구", "남구", "북구",
+  "해운대구", "사하구", "금정구", "강서구",
+  "연제구", "수영구", "사상구", "기장군"
+)
+
+
+# 2. 원자료 불러오기와 변수 점검 -------------------------------
+
+pt_raw <- read_excel(
+  pt_path,
+  sheet = "통합자료",
+  range = cell_cols("A:T")
+)
+
+pt_numeric <- c(
+  "dist_km", "price", "exarea_m2", "floor", "built_year",
+  "contract_year", "contract_month", "contract_day"
+)
+
+pt_key <- c(
+  "address", "address_road", "apt_name",
+  "contract_year", "contract_month", "contract_day",
+  "exarea_m2", "floor", "price", "built_year"
+)
+
+pt_required <- unique(
+  c(pt_numeric, pt_key, "district", "apt_id")
+)
+
+pt_missing <- setdiff(pt_required, names(pt_raw))
+
+if (length(pt_missing) > 0L) {
+  stop("필수 변수 누락: ", paste(pt_missing, collapse = ", "))
+}
+
+pt_raw <- pt_raw |>
+  mutate(
+    across(
+      all_of(pt_numeric),
+      ~ suppressWarnings(
+        as.numeric(gsub(",", "", trimws(as.character(.x))))
+      )
+    ),
+    district = trimws(as.character(district)),
+    apt_id = trimws(as.character(apt_id))
+  )
+
+pt_duplicates <- sum(
+  duplicated(as.data.frame(pt_raw[pt_key]))
+)
+
+cat("원자료 거래 수:", nrow(pt_raw), "\n")
+cat("핵심 거래정보 중복 행:", pt_duplicates, "\n")
+
+if (pt_duplicates > 0L) {
+  stop("중복 거래가 발견되었습니다. 중복 기준과 해당 행을 확인하세요.")
+}
+
+
+# 3. 기간·지역·거리 제한 --------------------------------------
+
+pt_candidate <- pt_raw |>
+  mutate(
+    contract_date = as.Date(
+      sprintf(
+        "%04d-%02d-%02d",
+        as.integer(contract_year),
+        as.integer(contract_month),
+        as.integer(contract_day)
+      ),
+      format = "%Y-%m-%d"
+    ),
+    year_month = format(contract_date, "%Y-%m")
+  ) |>
+  filter(
+    district %in% pt_busan,
+    between(contract_date, pt_start, pt_end),
+    is.finite(dist_km),
+    dist_km >= 0,
+
+    # 정확히 25km인 거래도 통제집단에 포함
+    dist_km <= 20 | dist_km >= 25
+  )
+
+
+# 4. 분석변수 생성 및 유효성 점검 -------------------------------
+
+t4_25_data <- pt_candidate |>
+  mutate(
+    age = contract_year - built_year,
+    trend = as.numeric(contract_date - pt_start) / 365.25
+  ) |>
+  filter(
+    !is.na(apt_id),
+    apt_id != "",
+    is.finite(price), price > 0,
+    is.finite(exarea_m2), exarea_m2 > 0,
+    is.finite(floor),
+    is.finite(built_year), built_year > 0,
+    is.finite(age), age >= 0,
+    is.finite(trend)
+  ) |>
+  mutate(
+    treat = as.integer(dist_km <= 20),
+    post = as.integer(contract_date >= pt_event),
+    ln_price = log(price),
+    ln_area = log(exarea_m2),
+    age_sq = age^2,
+    trend_sq = trend^2,
+    trend_cu = trend^3,
+
+    # 2011년 3월을 0으로 하는 상대 월
+    event_month =
+      12L * (as.integer(contract_year) - 2011L) +
+      (as.integer(contract_month) - 3L)
+  )
+
+# 2011년 3월 전체 제외
+pt25_data <- t4_25_data |>
+  filter(year_month != "2011-03")
+
+stopifnot(
+  nrow(pt25_data) > 0L,
+  all(pt25_data$contract_date >= pt_start),
+  all(pt25_data$contract_date <= pt_end),
+  !any(pt25_data$year_month == "2011-03"),
+  all(pt25_data$dist_km[pt25_data$treat == 1L] <= 20),
+  all(pt25_data$dist_km[pt25_data$treat == 0L] >= 25)
+)
+
+cat(
+  "\n설정한 분석기간:",
+  format(pt_start), "~", format(pt_end), "\n"
+)
+cat("기간·지역·거리 제한 후:", nrow(pt_candidate), "\n")
+cat(
+  "변수 유효성 조건으로 제외:",
+  nrow(pt_candidate) - nrow(t4_25_data), "\n"
+)
+cat(
+  "2011년 3월 제외 거래 수:",
+  nrow(t4_25_data) - nrow(pt25_data), "\n"
+)
+cat("최종 이벤트 스터디 표본:", nrow(pt25_data), "\n")
+cat(
+  "통제집단에 포함된 정확히 25km 거래 수:",
+  sum(pt25_data$dist_km == 25), "\n"
+)
+
+
+# 5. 집단별·기간별 표본 요약 ----------------------------------
+
+pt25_summary <- pt25_data |>
+  mutate(
+    group = if_else(
+      treat == 1L,
+      "처치: 20km 이내",
+      "통제: 25km 이상"
+    ),
+    period = if_else(
+      post == 0L,
+      "사고 이전",
+      "사고 이후"
+    )
+  ) |>
+  group_by(group, period) |>
+  summarise(
+    transactions = n(),
+    apartments = n_distinct(apt_id),
+    first_date = min(contract_date),
+    last_date = max(contract_date),
+    mean_price = mean(price),
+    mean_area = mean(exarea_m2),
+    mean_age = mean(age),
+    min_distance = min(dist_km),
+    max_distance = max(dist_km),
+    .groups = "drop"
+  )
+
+print(pt25_summary, n = Inf, width = Inf)
+
+pt25_cells <- with(
+  pt25_data,
+  table(
+    treat = factor(treat, levels = 0:1),
+    post = factor(post, levels = 0:1)
+  )
+)
+
+print(pt25_cells)
+stopifnot(all(pt25_cells > 0L))
+
+
+# 6. 월별 표본 확인 -------------------------------------------
+
+pt25_sample <- pt25_data |>
+  group_by(event_month, year_month, treat) |>
+  summarise(
+    transactions = n(),
+    apartments = n_distinct(apt_id),
+    .groups = "drop"
+  ) |>
+  arrange(event_month, treat)
+
+print(pt25_sample, n = Inf)
+
+# 분석기간에 포함되어야 하는 상대월:
+# 2010년 3월(-12) ~ 2012년 3월(12), 2011년 3월(0) 제외
+pt25_months <- setdiff(-12L:12L, 0L)
+
+pt25_expected_cells <- expand.grid(
+  event_month = pt25_months,
+  treat = 0:1,
+  KEEP.OUT.ATTRS = FALSE
+)
+
+pt25_empty_cells <- anti_join(
+  pt25_expected_cells,
+  pt25_sample,
+  by = c("event_month", "treat")
+)
+
+if (nrow(pt25_empty_cells) > 0L) {
+  print(pt25_empty_cells)
+  stop("거래가 없는 월·집단 조합이 있습니다.")
+}
+
+
+# 7. 월별 이벤트 스터디 추정 ----------------------------------
+# 기준월: 2011년 2월(event_month = -1)
+# 각 계수는 기준월 대비 처치·통제 가격 격차의 변화
+#
+# treat가 구·군 고정효과에 흡수되면 자동 제외될 수 있음.
+
+pt25_model <- feols(
+  ln_price ~
+    treat + post +
+    i(event_month, treat, ref = -1) +
+    ln_area + floor + age + age_sq +
+    trend + trend_sq + trend_cu |
+    district + contract_month + contract_year,
+  data = pt25_data,
+  vcov = ~apt_id
+)
+
+print(summary(pt25_model))
+
+cat("자동 제외된 변수:\n")
+print(pt25_model$collin.var)
+
+stopifnot(nobs(pt25_model) == nrow(pt25_data))
+
+
+# 8. 이벤트 계수와 95% 점별 신뢰구간 ---------------------------
+
+pt25_ct <- coeftable(pt25_model)
+
+pt25_terms <- grep(
+  "^event_month::(-?[0-9]+):treat$",
+  rownames(pt25_ct),
+  value = TRUE
+)
+
+stopifnot(length(pt25_terms) > 0L)
+
+pt25_ci <- confint(
+  pt25_model,
+  parm = pt25_terms,
+  level = 0.95
+)
+
+pt25_results <- data.frame(
+  term = pt25_terms,
+  event_month = as.integer(
+    sub(
+      "^event_month::(-?[0-9]+):treat$",
+      "\\1",
+      pt25_terms
+    )
+  ),
+  coefficient = unname(pt25_ct[pt25_terms, 1]),
+  std_error = unname(pt25_ct[pt25_terms, 2]),
+  p_value = unname(pt25_ct[pt25_terms, 4]),
+  lower_log = unname(pt25_ci[pt25_terms, 1]),
+  upper_log = unname(pt25_ci[pt25_terms, 2]),
+  row.names = NULL
+) |>
+  mutate(
+    effect_pct = 100 * expm1(coefficient),
+    lower_95_pct = 100 * expm1(lower_log),
+    upper_95_pct = 100 * expm1(upper_log)
+  ) |>
+  arrange(event_month)
+
+stopifnot(
+  !anyNA(pt25_results$event_month),
+  setequal(
+    pt25_results$event_month,
+    setdiff(pt25_months, -1L)
+  )
+)
+
+pt25_month_lookup <- pt25_data |>
+  distinct(event_month, year_month)
+
+pt25_results <- pt25_results |>
+  left_join(pt25_month_lookup, by = "event_month") |>
+  select(
+    year_month, event_month,
+    coefficient, std_error, p_value,
+    effect_pct, lower_95_pct, upper_95_pct,
+    everything()
+  )
+
+cat("\n월별 이벤트 스터디 결과:\n")
+print(pt25_results, row.names = FALSE)
+
+
+# 9. 사고 이전 계수 공동검정 ----------------------------------
+# H0: 기준월을 제외한 사고 이전 월별 계수가 모두 0
+#
+# 2010년 3월은 3월 11일부터의 거래만 포함.
+# 기준월은 2011년 2월.
+
+pt25_pre_results <- pt25_results |>
+  filter(event_month <= -2L)
+
+stopifnot(nrow(pt25_pre_results) > 0L)
+
+cat("\n사고 이전 월별 추정 결과:\n")
+print(
+  pt25_pre_results |>
+    select(
+      year_month, event_month,
+      coefficient, std_error, p_value,
+      effect_pct, lower_95_pct, upper_95_pct
+    ),
+  row.names = FALSE
+)
+
+pt25_pretest <- wald(
+  pt25_model,
+  keep = "^event_month::-[0-9]+:treat$",
+  print = FALSE
+)
+
+cat("\n사고 이전 계수 공동검정:\n")
+print(pt25_pretest)
+
+
+# 10. 그래프용 기준월 추가 ------------------------------------
+# 기준월의 0은 추정값이 아니라 정규화한 값
+
+pt25_plot_data <- bind_rows(
+  pt25_results |>
+    select(
+      event_month,
+      effect_pct,
+      lower_95_pct,
+      upper_95_pct
+    ),
+  data.frame(
+    event_month = -1L,
+    effect_pct = 0,
+    lower_95_pct = NA_real_,
+    upper_95_pct = NA_real_
+  )
+) |>
+  arrange(event_month)
+
+
+# 11. 사고 전후 전체 그래프 -----------------------------------
+
+pt25_plot_all <- ggplot(
+  pt25_plot_data,
+  aes(x = event_month, y = effect_pct)
+) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    color = "firebrick"
+  ) +
+  geom_errorbar(
+    data = filter(pt25_plot_data, event_month != -1L),
+    aes(ymin = lower_95_pct, ymax = upper_95_pct),
+    width = 0.15,
+    color = "#35689A"
+  ) +
+  geom_point(
+    data = filter(pt25_plot_data, event_month != -1L),
+    color = "#35689A",
+    size = 2
+  ) +
+  geom_point(
+    data = filter(pt25_plot_data, event_month == -1L),
+    shape = 18,
+    color = "black",
+    size = 3.5
+  ) +
+  scale_x_continuous(
+    breaks = seq(-12, 12, by = 3)
+  ) +
+  labs(
+    title = "사고 전후 상대적 아파트 가격 변화",
+    subtitle = paste0(
+      "처치: 20km 이내 / 통제: 25km 이상",
+      " / 기준월: 2011년 2월"
+    ),
+    x = "2011년 3월 기준 상대적 개월 수",
+    y = "기준월 대비 조정된 집단 간 가격비율 변화(%)",
+    caption = paste0(
+      "분석기간: 2010.03.11~2012.03.10. 2011년 3월 전체 제외.\n",
+      "2010년 3월은 11일부터, 2012년 3월은 10일까지 포함.\n",
+      "막대는 95% 점별 신뢰구간. 검은 마름모는 기준월의 정규화된 값.\n",
+      "구·군, 계약월, 계약연도 고정효과 및 주택 특성·3차 시간추세 통제."
+    )
+  ) +
+  theme_minimal(base_size = 12)
+
+print(pt25_plot_all)
+
+
+# 12. 사고 이전 구간 확대 그래프 ------------------------------
+
+pt25_plot_pre <- ggplot(
+  filter(pt25_plot_data, event_month < 0L),
+  aes(x = event_month, y = effect_pct)
+) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_errorbar(
+    data = filter(pt25_plot_data, event_month <= -2L),
+    aes(ymin = lower_95_pct, ymax = upper_95_pct),
+    width = 0.15,
+    color = "#35689A"
+  ) +
+  geom_point(
+    data = filter(pt25_plot_data, event_month <= -2L),
+    color = "#35689A",
+    size = 2
+  ) +
+  geom_point(
+    data = filter(pt25_plot_data, event_month == -1L),
+    shape = 18,
+    color = "black",
+    size = 3.5
+  ) +
+  scale_x_continuous(
+    breaks = -12:-1
+  ) +
+  labs(
+    title = "사고 이전 평행추세 진단",
+    subtitle = paste0(
+      "처치: 20km 이내 / 통제: 25km 이상",
+      " / 기준월: 2011년 2월"
+    ),
+    x = "2011년 3월 기준 상대적 개월 수",
+    y = "기준월 대비 조정된 집단 간 가격비율 변화(%)",
+    caption = paste0(
+      "사전 표본: 2010.03.11~2011.02.28.\n",
+      "막대는 95% 점별 신뢰구간. 검은 마름모는 기준월의 정규화된 값.\n",
+      "기준월을 제외한 사전 계수 전체에 대해 공동검정 실시."
+    )
+  ) +
+  theme_minimal(base_size = 12)
+
+print(pt25_plot_pre)
+
+ggsave(file.path(figure_dir, "fig3_event_study.png"),
+       pt25_plot_all, width = 9, height = 6, dpi = 200)
+```

@@ -1,0 +1,591 @@
+---
+title: "그림 1. 고리원전과의 거리별 아파트 거래가격"
+author: "정승원"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+# ============================================================
+# Tanaka Figure 2 형태의 기술적 그래프
+# 공통 준비 + Panel A
+#
+# Panel A:
+#   사고 이전 365일 / 사고 이후 365일
+#   거리별 아파트 거래가격
+#   20~25km 구간도 포함
+#
+# 주택 특성 및 고정효과 미통제
+# 거래가격 단위: 만원
+# ============================================================
+
+library(readxl)
+library(dplyr)
+library(ggplot2)
+source("../R/common.R")
+
+
+# 1. 엑셀 불러오기 ---------------------------------------------
+
+fig2_file <- data_path
+
+if (!file.exists(fig2_file)) {
+  stop("엑셀 파일 경로를 확인하세요.")
+}
+
+fig2_excel <- read_excel(
+  fig2_file,
+  sheet = "통합자료",
+  range = cell_cols("A:T")
+)
+
+fig2_required <- c(
+  "district", "apt_id", "dist_km", "price",
+  "contract_year", "contract_month", "contract_day"
+)
+
+fig2_missing <- setdiff(
+  fig2_required,
+  names(fig2_excel)
+)
+
+if (length(fig2_missing) > 0L) {
+  stop(
+    "필수 변수 누락: ",
+    paste(fig2_missing, collapse = ", ")
+  )
+}
+
+fig2_numeric <- c(
+  "dist_km", "price",
+  "contract_year", "contract_month", "contract_day"
+)
+
+fig2_excel <- fig2_excel |>
+  mutate(
+    across(
+      all_of(fig2_numeric),
+      ~ suppressWarnings(
+        as.numeric(gsub(",", "", as.character(.x)))
+      )
+    ),
+    district = trimws(as.character(district)),
+    apt_id = trimws(as.character(apt_id))
+  )
+
+cat("원자료 거래 수:", nrow(fig2_excel), "\n")
+
+
+# 2. 공통 분석자료 준비 ----------------------------------------
+
+fig2_event <- as.Date("2011-03-11")
+
+fig2_busan <- c(
+  "중구", "서구", "동구", "영도구", "부산진구",
+  "동래구", "남구", "북구", "해운대구", "사하구",
+  "금정구", "강서구", "연제구", "수영구", "사상구",
+  "기장군"
+)
+
+fig2_raw <- fig2_excel |>
+  mutate(
+    contract_date = as.Date(
+      sprintf(
+        "%04d-%02d-%02d",
+        as.integer(contract_year),
+        as.integer(contract_month),
+        as.integer(contract_day)
+      ),
+      format = "%Y-%m-%d"
+    ),
+
+    relative_day = as.integer(
+      contract_date - fig2_event
+    ),
+
+    post = as.integer(relative_day >= 0)
+  ) |>
+  filter(
+    district %in% fig2_busan,
+    !is.na(contract_date),
+    is.finite(price),
+    price > 0,
+    is.finite(dist_km),
+    dist_km >= 0
+  )
+
+stopifnot(nrow(fig2_raw) > 0L)
+
+
+# 3. Panel B에서도 사용할 국소선형회귀 함수 ---------------------
+# 같은 가로축 값을 가진 거래를 평균과 거래 수로 집계.
+# 거래 수를 가중치에 반영함.
+
+fig2_local_linear <- function(
+    data,
+    x_var,
+    y_var,
+    grid,
+    bandwidth,
+    min_observations = 20L
+) {
+
+  stopifnot(
+    is.finite(bandwidth),
+    bandwidth > 0
+  )
+
+  dat <- data.frame(
+    x = data[[x_var]],
+    y = data[[y_var]]
+  ) |>
+    filter(
+      is.finite(x),
+      is.finite(y)
+    ) |>
+    group_by(x) |>
+    summarise(
+      y_mean = mean(y),
+      n = n(),
+      .groups = "drop"
+    )
+
+  results <- lapply(grid, function(x0) {
+
+    u <- (dat$x - x0) / bandwidth
+    inside <- abs(u) < 1
+
+    local_n <- sum(dat$n[inside])
+
+    if (
+      sum(inside) < 2L ||
+      local_n < min_observations
+    ) {
+      return(
+        data.frame(
+          x = x0,
+          fitted = NA_real_,
+          local_transactions = local_n
+        )
+      )
+    }
+
+    uu <- u[inside]
+    yy <- dat$y_mean[inside]
+
+    # Epanechnikov 핵함수 × 거래 수
+    ww <- 0.75 * (1 - uu^2) * dat$n[inside]
+
+    s0 <- sum(ww)
+    s1 <- sum(ww * uu)
+    s2 <- sum(ww * uu^2)
+
+    t0 <- sum(ww * yy)
+    t1 <- sum(ww * uu * yy)
+
+    denominator <- s0 * s2 - s1^2
+
+    fitted_value <- if (
+      !is.finite(denominator) ||
+      denominator <= 1e-12 * max(1, s0 * s2)
+    ) {
+      NA_real_
+    } else {
+      (s2 * t0 - s1 * t1) / denominator
+    }
+
+    data.frame(
+      x = x0,
+      fitted = fitted_value,
+      local_transactions = local_n
+    )
+  })
+
+  bind_rows(results)
+}
+
+
+# 4. Panel A 분석자료 생성 -------------------------------------
+# 사고 이전: -365 ~ -1일
+# 사고 이후:    0 ~ 364일
+# 각 기간을 정확히 365일로 설정.
+# 거리별 그래프이므로 20~25km도 포함.
+
+fig2_a_data <- fig2_raw |>
+  filter(
+    relative_day >= -365L,
+    relative_day < 365L
+  ) |>
+  mutate(
+    period = if_else(
+      relative_day < 0L,
+      "사고 이전",
+      "사고 이후"
+    )
+  )
+
+stopifnot(
+  nrow(fig2_a_data) > 0L,
+  all(
+    c("사고 이전", "사고 이후") %in%
+      fig2_a_data$period
+  )
+)
+
+cat("\nPanel A 표본 요약\n")
+
+print(
+  fig2_a_data |>
+    group_by(period) |>
+    summarise(
+      transactions = n(),
+      first_date = min(contract_date),
+      last_date = max(contract_date),
+      min_price = min(price),
+      median_price = median(price),
+      max_price = max(price),
+      min_distance = min(dist_km),
+      max_distance = max(dist_km),
+      .groups = "drop"
+    ),
+  width = Inf
+)
+
+
+# 5. 12~18km 구간의 관측 분포 확인 ------------------------------
+
+fig2_distance_check <- fig2_a_data |>
+  filter(
+    dist_km >= 12,
+    dist_km <= 18
+  ) |>
+  mutate(
+    distance_bin = floor(dist_km * 2) / 2
+  ) |>
+  group_by(period, distance_bin) |>
+  summarise(
+    transactions = n(),
+
+    apartments = n_distinct(
+      apt_id[!is.na(apt_id) & apt_id != ""]
+    ),
+
+    distinct_distances = n_distinct(dist_km),
+    min_distance = min(dist_km),
+    max_distance = max(dist_km),
+    mean_price = mean(price),
+    .groups = "drop"
+  ) |>
+  arrange(distance_bin, period)
+
+cat("\n12~18km 구간의 0.5km별 관측 분포\n")
+
+print(
+  fig2_distance_check,
+  n = Inf,
+  width = Inf
+)
+
+
+# 6. 안정성 점검을 추가한 거리별 국소선형회귀 --------------------
+# 아래는 불안정한 추정을 막기 위한 구현상 기준이며,
+# Tanaka 원논문에서 제시한 기준은 아님.
+#
+# - 주변 거래 20건 이상
+# - 서로 다른 거리값 5개 이상
+# - 추정 위치 양쪽에 관측된 거리값 존재
+# - 가중된 거리 분산이 지나치게 작지 않음
+# - 회귀행렬의 조건수가 지나치게 크지 않음
+
+fig2_local_linear_checked <- function(
+    data,
+    grid,
+    bandwidth = 1,
+    min_transactions = 20L,
+    min_distances = 5L,
+    min_effective_distances = 3,
+    max_condition = 1e6
+) {
+
+  stopifnot(
+    is.finite(bandwidth),
+    bandwidth > 0
+  )
+
+  dat <- data |>
+    filter(
+      is.finite(dist_km),
+      is.finite(price)
+    ) |>
+    group_by(dist_km) |>
+    summarise(
+      mean_price = mean(price),
+      transactions = n(),
+      .groups = "drop"
+    )
+
+  results <- lapply(grid, function(x0) {
+
+    u <- (dat$dist_km - x0) / bandwidth
+    inside <- abs(u) < 1
+
+    z <- u[inside]
+    y <- dat$mean_price[inside]
+    counts <- dat$transactions[inside]
+
+    local_n <- sum(counts)
+    local_distances <- length(z)
+
+    fitted_value <- NA_real_
+    effective_distances <- NA_real_
+    condition_number <- NA_real_
+    reason <- "정상"
+
+    if (local_n < min_transactions) {
+
+      reason <- "거래 수 부족"
+
+    } else if (local_distances < min_distances) {
+
+      reason <- "서로 다른 거리값 부족"
+
+    } else if (!any(z < 0) || !any(z > 0)) {
+
+      reason <- "추정 위치 한쪽에만 관측"
+
+    } else {
+
+      weights <- 0.75 * (1 - z^2) * counts
+      weight_share <- weights / sum(weights)
+
+      # 거래가 몇 개 거리값에 집중되는지 점검
+      effective_distances <- 1 / sum(weight_share^2)
+
+      z_mean <- sum(weight_share * z)
+
+      z_variance <- sum(
+        weight_share * (z - z_mean)^2
+      )
+
+      design <- cbind(1, z)
+
+      weighted_design <- sweep(
+        design,
+        1,
+        sqrt(weights),
+        "*"
+      )
+
+      condition_number <- kappa(
+        weighted_design,
+        exact = TRUE
+      )
+
+      if (effective_distances < min_effective_distances) {
+
+        reason <- "소수 거리값에 가중치 집중"
+
+      } else if (z_variance < 1e-6) {
+
+        reason <- "국소 거리 분산 부족"
+
+      } else if (
+        !is.finite(condition_number) ||
+        condition_number > max_condition
+      ) {
+
+        reason <- "회귀행렬 불안정"
+
+      } else {
+
+        fit <- lm.wfit(
+          x = design,
+          y = y,
+          w = weights
+        )
+
+        if (
+          fit$rank == 2L &&
+          is.finite(fit$coefficients[1])
+        ) {
+          fitted_value <- unname(
+            fit$coefficients[1]
+          )
+        } else {
+          reason <- "회귀계수 추정 불가"
+        }
+      }
+    }
+
+    data.frame(
+      distance = x0,
+      fitted = fitted_value,
+      local_transactions = local_n,
+      local_distances = local_distances,
+      effective_distances = effective_distances,
+      condition_number = condition_number,
+      reason = reason
+    )
+  })
+
+  bind_rows(results)
+}
+
+
+# 7. 사고 전후 거리별 곡선 추정 ---------------------------------
+
+fig2_a_ranges <- fig2_a_data |>
+  group_by(period) |>
+  summarise(
+    lower = min(dist_km),
+    upper = max(dist_km),
+    .groups = "drop"
+  )
+
+fig2_a_lower <- max(fig2_a_ranges$lower)
+fig2_a_upper <- min(fig2_a_ranges$upper)
+
+if (fig2_a_lower >= fig2_a_upper) {
+  stop("사고 이전과 이후의 공통 거리 범위가 부족합니다.")
+}
+
+fig2_a_grid_checked <- seq(
+  fig2_a_lower,
+  fig2_a_upper,
+  length.out = 400
+)
+
+fig2_a_checked <- bind_rows(
+  lapply(
+    c("사고 이전", "사고 이후"),
+    function(p) {
+
+      fig2_local_linear_checked(
+        data = filter(
+          fig2_a_data,
+          period == p
+        ),
+        grid = fig2_a_grid_checked,
+        bandwidth = 1
+      ) |>
+        mutate(period = p)
+    }
+  )
+) |>
+  group_by(period) |>
+  arrange(distance, .by_group = TRUE) |>
+  mutate(
+    # 표시할 수 없는 구간을 선으로 연결하지 않음
+    segment = cumsum(is.na(fitted))
+  ) |>
+  ungroup()
+
+cat("\nPanel A 평활화 지점별 점검 결과\n")
+
+print(
+  fig2_a_checked |>
+    count(
+      period,
+      reason,
+      name = "grid_points"
+    ),
+  n = Inf
+)
+
+# 음의 예측값을 임의로 0으로 바꾸지 않고 점검
+fig2_negative_predictions <- fig2_a_checked |>
+  filter(
+    !is.na(fitted),
+    fitted <= 0
+  )
+
+if (nrow(fig2_negative_predictions) > 0L) {
+
+  print(fig2_negative_predictions)
+
+  warning(
+    "음의 예측값이 남아 있습니다. ",
+    "해당 거리 구간을 추가 점검하세요."
+  )
+}
+
+
+# 8. Panel A 그래프 --------------------------------------------
+
+fig2_panel_a_checked <- ggplot(
+  filter(
+    fig2_a_checked,
+    !is.na(fitted)
+  ),
+  aes(
+    x = distance,
+    y = fitted,
+    color = period,
+    linetype = period,
+    group = interaction(period, segment)
+  )
+) +
+  geom_line(linewidth = 0.9) +
+  geom_vline(
+    xintercept = c(20, 25),
+    color = "gray65",
+    linetype = "dotted"
+  ) +
+  scale_color_manual(
+    values = c(
+      "사고 이전" = "#2463D3",
+      "사고 이후" = "#D73027"
+    ),
+    breaks = c(
+      "사고 이전",
+      "사고 이후"
+    )
+  ) +
+  scale_linetype_manual(
+    values = c(
+      "사고 이전" = "dashed",
+      "사고 이후" = "solid"
+    ),
+    breaks = c(
+      "사고 이전",
+      "사고 이후"
+    )
+  ) +
+  scale_y_continuous(
+    labels = function(x) {
+      format(
+        x,
+        big.mark = ",",
+        scientific = FALSE,
+        trim = TRUE
+      )
+    }
+  ) +
+  labs(
+    title = "Panel A. 원전과의 거리에 따른 아파트 가격",
+    subtitle = "후쿠시마 사고 전후 각각 365일",
+    x = "고리원전으로부터의 거리(km)",
+    y = "아파트 거래가격(만원)",
+    color = NULL,
+    linetype = NULL,
+
+    caption = paste0(
+      "국소선형회귀, Epanechnikov 핵함수, 대역폭 1km.\n",
+      "관측이 부족하거나 수치적으로 불안정한 지점은 표시하지 않음.\n",
+      "20~25km 구간 포함. 주택 특성 및 고정효과 미통제."
+    )
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    plot.caption = element_text(hjust = 0)
+  )
+
+print(fig2_panel_a_checked)
+
+ggsave(file.path(figure_dir, "fig1_price_by_distance.png"),
+       fig2_panel_a_checked, width = 9, height = 6, dpi = 200)
+```

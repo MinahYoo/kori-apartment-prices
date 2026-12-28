@@ -1,0 +1,201 @@
+---
+title: "부록 D. Honest DiD와 처치집단 선형추세"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# 자료 준비
+```{r prep}
+source("../R/common.R")
+
+raw <- read_trades()
+```
+
+# 1. 1년 창 이벤트 스터디
+```{r es}
+# 1년 창: 2010-03-11 ~ 2012-03-10, 2011년 3월 제외
+# 기준월: 2011년 2월 (event_month = -1)
+es_data <- make_sample(raw, as.Date("2010-03-11"), as.Date("2012-03-10")) |>
+  keep_groups() |>
+  filter(event_month != 0L)
+
+cat("관측치:", nrow(es_data), "\n")  # 기대값 61,991
+
+es_model <- feols(
+  ln_price ~ treat + post + i(event_month, treat, ref = -1) +
+    ln_area + floor + age + age_sq + trend + trend_sq + trend_cu |
+    district + contract_month + contract_year,
+  data = es_data, vcov = ~ apt_id
+)
+
+cat("\n사전 계수 공동검정:\n")
+print(wald(es_model, keep = "^event_month::-[0-9]+:treat$", print = FALSE))
+```
+
+# 2. Honest DiD
+```{r honest}
+# ============================================================
+# Rambachan & Roth (2023)
+# 사전: event_month -12 ~ -2 (11개) / 사후: 2011년 4~6월 (1~3)
+# 대상: 4~6월 평균, 6월
+# (1) relative magnitudes: Mbar = 0 ~ 2
+# (2) smoothness: M = 0, 0.0025, 0.005, 0.01 (4~6월 평균)
+# ============================================================
+
+# 설치: remotes::install_github("asheshrambachan/HonestDiD")
+library(HonestDiD)
+library(ggplot2)
+
+hd_pre <- -12:-2
+hd_post <- 1:3
+hd_terms <- paste0("event_month::", c(hd_pre, hd_post), ":treat")
+stopifnot(all(hd_terms %in% names(coef(es_model))))
+
+hd_beta <- unname(coef(es_model)[hd_terms])
+hd_sigma <- unname(vcov(es_model)[hd_terms, hd_terms])
+hd_npre <- length(hd_pre)
+hd_npost <- length(hd_post)
+
+hd_targets <- list(
+  "4~6월 평균" = c(1, 1, 1) / 3,
+  "6월"        = c(0, 0, 1)
+)
+
+hd_Mbar <- seq(0, 2, by = 0.25)
+
+hd_run <- function(l_vec, label) {
+  original <- constructOriginalCS(
+    betahat = hd_beta, sigma = hd_sigma,
+    numPrePeriods = hd_npre, numPostPeriods = hd_npost,
+    l_vec = l_vec
+  )
+  robust <- createSensitivityResults_relativeMagnitudes(
+    betahat = hd_beta, sigma = hd_sigma,
+    numPrePeriods = hd_npre, numPostPeriods = hd_npost,
+    Mbarvec = hd_Mbar, l_vec = l_vec
+  )
+  point <- sum(l_vec * hd_beta[(hd_npre + 1):(hd_npre + hd_npost)])
+
+  table <- robust |>
+    transmute(
+      Mbar,
+      lower_pct = round(100 * expm1(lb), 2),
+      upper_pct = round(100 * expm1(ub), 2),
+      zero_excluded = !(lb <= 0 & ub >= 0)
+    )
+
+  first_incl <- which(!table$zero_excluded)[1]
+  breakdown <- if (is.na(first_incl)) {
+    paste0("> ", max(hd_Mbar))
+  } else if (first_incl == 1) {
+    "0 (Mbar = 0에서도 0 포함)"
+  } else {
+    as.character(table$Mbar[first_incl - 1])
+  }
+
+  cat("\n====", label, "====\n")
+  cat("점추정치(%):", round(100 * expm1(point), 2), "\n")
+  cat("기존 95% 신뢰구간(%):",
+      round(100 * expm1(original$lb), 2), "~",
+      round(100 * expm1(original$ub), 2), "\n")
+  print(as.data.frame(table), row.names = FALSE)
+  cat("Breakdown Mbar:", breakdown, "\n")
+
+  print(
+    createSensitivityPlot_relativeMagnitudes(robust, original) +
+      ggtitle(paste0("Honest DiD (relative magnitudes): ", label))
+  )
+
+  invisible(list(original = original, robust = robust, table = table))
+}
+
+hd_results <- lapply(names(hd_targets), function(nm) hd_run(hd_targets[[nm]], nm))
+names(hd_results) <- names(hd_targets)
+
+# Smoothness (4~6월 평균)
+hd_M <- c(0, 0.0025, 0.005, 0.01)
+hd_sd <- createSensitivityResults(
+  betahat = hd_beta, sigma = hd_sigma,
+  numPrePeriods = hd_npre, numPostPeriods = hd_npost,
+  Mvec = hd_M, l_vec = hd_targets[["4~6월 평균"]]
+)
+
+cat("\n==== Smoothness: 4~6월 평균 ====\n")
+print(
+  hd_sd |>
+    transmute(
+      M,
+      lower_pct = round(100 * expm1(lb), 2),
+      upper_pct = round(100 * expm1(ub), 2)
+    ) |>
+    as.data.frame(),
+  row.names = FALSE
+)
+```
+
+# 3. 처치집단 선형추세
+```{r linear_trend}
+# ============================================================
+# 사후 월별 처치 더미 pm1~pm12 (기준: 사고 이전 1년 평균)
+# 공통 추세 모형 vs treat × trend 추가 모형
+# ============================================================
+
+rb_data <- es_data
+for (k in 1:12) {
+  rb_data[[paste0("pm", k)]] <- as.integer(rb_data$treat == 1 & rb_data$event_month == k)
+}
+rb_post_terms <- paste0("pm", 1:12)
+
+rb_controls <- "ln_area + floor + age + age_sq + trend + trend_sq + trend_cu"
+rb_fe <- "district + contract_month + contract_year"
+
+rb_base <- feols(
+  as.formula(paste0(
+    "ln_price ~ treat + post + ", paste(rb_post_terms, collapse = " + "),
+    " + ", rb_controls, " | ", rb_fe
+  )),
+  data = rb_data, vcov = ~ apt_id
+)
+
+rb_trend <- feols(
+  as.formula(paste0(
+    "ln_price ~ treat + post + ", paste(rb_post_terms, collapse = " + "),
+    " + treat:trend + ", rb_controls, " | ", rb_fe
+  )),
+  data = rb_data, vcov = ~ apt_id
+)
+
+cat("\n처치집단 선형추세 (treat × trend, 연간)\n")
+print(coeftable(rb_trend)["treat:trend", , drop = FALSE])
+
+rb_extract <- function(model, label) {
+  ct <- coeftable(model)
+  ci <- confint(model, parm = rb_post_terms, level = 0.95)
+  data.frame(
+    model = label,
+    event_month = 1:12,
+    effect_pct = round(100 * expm1(ct[rb_post_terms, 1]), 2),
+    lower_95_pct = round(100 * expm1(ci[rb_post_terms, 1]), 2),
+    upper_95_pct = round(100 * expm1(ci[rb_post_terms, 2]), 2),
+    p_value = round(ct[rb_post_terms, 4], 4),
+    row.names = NULL
+  )
+}
+
+rb_lookup <- rb_data |> distinct(event_month, year_month)
+
+print(
+  bind_rows(rb_extract(rb_base, "공통 추세"), rb_extract(rb_trend, "선형추세 추가")) |>
+    left_join(rb_lookup, by = "event_month") |>
+    select(model, year_month, effect_pct, lower_95_pct, upper_95_pct, p_value),
+  row.names = FALSE
+)
+
+cat("\n4~6월 공동검정: 공통 추세\n")
+print(wald(rb_base, keep = "^pm[1-3]$", print = FALSE))
+cat("\n4~6월 공동검정: 선형추세 추가\n")
+print(wald(rb_trend, keep = "^pm[1-3]$", print = FALSE))
+```

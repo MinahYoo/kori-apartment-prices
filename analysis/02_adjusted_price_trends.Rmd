@@ -1,0 +1,571 @@
+---
+title: "그림 2. 주택 특성과 지역 차이를 조정한 가격 추이"
+author: "정승원"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+# ============================================================
+# Panel B: 사고 전후 1년간 두 집단의 가격추세
+# 이전 청크 없이 단독 실행 가능
+#
+# 처치집단: 고리원전 20km 이내
+# 통제집단: 고리원전 25km 이상
+# 제외지역: 20km 초과~25km 미만
+#
+# 사고 이전: 2010-03-11 ~ 2011-03-10
+# 사고 이후: 2011-03-11 ~ 2012-03-10
+# 상대적 일수: -365 ~ 365
+# 2011년 3월 포함
+#
+# 국소선형회귀:
+# 삼각형 커널, 대역폭 60일
+# 양의 가중치를 갖는 거래가 최소 20건인 지점만 추정
+# 집단별·사고 전후별로 별도 추정
+#
+# 주택 특성·구군 효과 조정: 조정곡선과 월별 DID 계수 그림을 별도로 생성
+# ============================================================
+
+library(readxl)
+library(dplyr)
+library(ggplot2)
+library(fixest)
+source("../R/common.R")
+
+
+# 1. 분석 설정 -------------------------------------------------
+
+fig2_event <- as.Date("2011-03-11")
+fig2_b_start <- as.Date("2010-03-11")
+fig2_b_end <- as.Date("2012-03-10")
+
+fig2_b_bandwidth <- 60
+fig2_b_min_observations <- 20L
+
+fig2_b_groups <- c(
+  "처치: 20km 이내",
+  "통제: 25km 이상"
+)
+
+fig2_b_busan <- c(
+  "중구", "서구", "동구", "영도구",
+  "부산진구", "동래구", "남구", "북구",
+  "해운대구", "사하구", "금정구", "강서구",
+  "연제구", "수영구", "사상구", "기장군"
+)
+
+
+# 2. 프로젝트에서 엑셀 파일 찾기 -------------------------------
+
+fig2_path <- data_path
+if (!file.exists(fig2_path)) stop("파일 경로를 확인하세요: ", fig2_path)
+
+cat("사용한 엑셀 파일:", fig2_path, "\n")
+
+fig2_raw <- read_excel(
+  fig2_path,
+  sheet = "통합자료",
+  range = cell_cols("A:T")
+)
+
+
+# 3. 필수 변수·숫자형 정리 및 중복 점검 -------------------------
+
+fig2_numeric <- c(
+  "dist_km", "price", "ln_price", "age", "exarea_m2", "floor", "built_year",
+  "contract_year", "contract_month", "contract_day"
+)
+
+fig2_key <- c(
+  "address", "address_road", "apt_name",
+  "contract_year", "contract_month", "contract_day",
+  "exarea_m2", "floor", "price", "built_year"
+)
+
+fig2_required <- unique(
+  c(fig2_numeric, fig2_key, "district", "apt_id")
+)
+
+fig2_missing <- setdiff(
+  fig2_required,
+  names(fig2_raw)
+)
+
+if (length(fig2_missing) > 0L) {
+  stop(
+    "필수 변수 누락: ",
+    paste(fig2_missing, collapse = ", ")
+  )
+}
+
+fig2_raw <- fig2_raw |>
+  mutate(
+    across(
+      all_of(fig2_numeric),
+      ~ suppressWarnings(
+        as.numeric(
+          gsub(",", "", trimws(as.character(.x)))
+        )
+      )
+    ),
+    district = trimws(as.character(district))
+  )
+
+fig2_duplicates <- sum(
+  duplicated(as.data.frame(fig2_raw[fig2_key]))
+)
+
+cat("원자료 거래 수:", nrow(fig2_raw), "\n")
+cat("핵심 거래정보 중복 행:", fig2_duplicates, "\n")
+
+if (fig2_duplicates > 0L) {
+  stop("중복 거래가 발견되었습니다. 해당 행을 확인하세요.")
+}
+
+fig2_raw <- fig2_raw |>
+  mutate(
+    contract_date = as.Date(
+      sprintf(
+        "%04d-%02d-%02d",
+        as.integer(contract_year),
+        as.integer(contract_month),
+        as.integer(contract_day)
+      ),
+      format = "%Y-%m-%d"
+    )
+  )
+
+
+# 4. Panel B 표본 생성 -----------------------------------------
+# 2011년 3월을 제외하지 않음.
+# 가격과 거리의 유효성을 점검하며,
+# 회귀분석에 필요한 주택 특성 및 단지 ID의 유효성을 함께 점검함.
+
+fig2_b_data <- fig2_raw |>
+  filter(
+    district %in% fig2_b_busan,
+    between(contract_date, fig2_b_start, fig2_b_end),
+    is.finite(dist_km),
+    dist_km >= 0,
+    dist_km <= 20 | dist_km >= 25,
+    is.finite(price),
+    price > 0,
+    is.finite(ln_price),
+    is.finite(exarea_m2), exarea_m2 > 0,
+    is.finite(floor), is.finite(age),
+    !is.na(apt_id), !is.na(contract_year), !is.na(contract_month)
+  ) |>
+  mutate(
+    relative_day = as.integer(contract_date - fig2_event),
+    post = as.integer(relative_day >= 0L),
+    treat = as.integer(dist_km <= 20),
+    group = if_else(
+      treat == 1L,
+      fig2_b_groups[1L],
+      fig2_b_groups[2L]
+    )
+  )
+
+stopifnot(
+  nrow(fig2_b_data) > 0L,
+  all(fig2_b_data$relative_day >= -365L),
+  all(fig2_b_data$relative_day <= 365L),
+  all(
+    fig2_b_data$dist_km[
+      fig2_b_data$treat == 1L
+    ] <= 20
+  ),
+  all(
+    fig2_b_data$dist_km[
+      fig2_b_data$treat == 0L
+    ] >= 25
+  )
+)
+
+
+# 5. 표본 요약 -------------------------------------------------
+
+cat("\nPanel B 표본 요약\n")
+cat(
+  "사고 이전:",
+  format(fig2_b_start), "~", format(fig2_event - 1L), "\n"
+)
+cat(
+  "사고 이후:",
+  format(fig2_event), "~", format(fig2_b_end), "\n"
+)
+cat("최종 분석 거래 수:", nrow(fig2_b_data), "\n")
+
+print(
+  fig2_b_data |>
+    group_by(group, post) |>
+    summarise(
+      transactions = n(),
+      first_date = min(contract_date),
+      last_date = max(contract_date),
+      mean_price = mean(price),
+      min_distance = min(dist_km),
+      max_distance = max(dist_km),
+      .groups = "drop"
+    ),
+  n = Inf,
+  width = Inf
+)
+
+fig2_b_cells <- with(
+  fig2_b_data,
+  table(
+    treat = factor(treat, levels = 0:1),
+    post = factor(post, levels = 0:1)
+  )
+)
+
+print(fig2_b_cells)
+stopifnot(all(fig2_b_cells > 0L))
+
+
+# 6A. 월별 DID와 동일한 형태의 모형 ----------------------------
+# 04_monthly_did.Rmd와 같은 모형을 추정해 조정 가격 계산에 사용
+fig2_b_data <- fig2_b_data |>
+  mutate(
+    ln_area = log(exarea_m2),
+    age2 = age^2,
+    time = relative_day / 365,
+    time2 = time^2,
+    time3 = time^3,
+    post_period = if_else(post == 1L,
+                          format(contract_date, "%Y-%m"), "pre")
+  )
+
+if (nrow(fig2_b_data) != 65881L) {
+  stop("기존 DID 표본 수 65,881건과 다릅니다. 필터를 확인하세요.")
+}
+stopifnot(max(abs(fig2_b_data$ln_price - log(fig2_b_data$price))) < 1e-5)
+
+fig2_model <- feols(
+  ln_price ~ post + i(post_period, treat, ref = "pre") +
+    ln_area + floor + age + age2 + time + time2 + time3 |
+    district + contract_month + contract_year,
+  data = fig2_b_data,
+  vcov = ~apt_id,
+  fixef.rm = "none"
+)
+stopifnot(nobs(fig2_model) == nrow(fig2_b_data))
+print(etable(fig2_model))
+
+# 표 3의 월별 DID 계수와 비교
+fig2_expected <- c(
+  "2011-03"=-0.0478029571, "2011-04"=-0.0302664772,
+  "2011-05"=-0.0435334117, "2011-06"=-0.0664305306,
+  "2011-07"=-0.0014756017, "2011-08"=-0.0044646056,
+  "2011-09"= 0.0335972086, "2011-10"=-0.0051461412,
+  "2011-11"= 0.0009448517, "2011-12"=-0.0039554904,
+  "2012-01"=-0.0458405637, "2012-02"=-0.0019685110,
+  "2012-03"= 0.0194426113
+)
+fig2_terms <- paste0("post_period::", names(fig2_expected), ":treat")
+if (!all(fig2_terms %in% names(coef(fig2_model)))) {
+  stop("월별 계수 일부가 식별되지 않았습니다. 공선성과 표본을 확인하세요.")
+}
+fig2_check <- data.frame(
+  period = names(fig2_expected),
+  original = unname(fig2_expected),
+  reconstructed = unname(coef(fig2_model)[fig2_terms])
+)
+fig2_check$difference <- fig2_check$reconstructed - fig2_check$original
+print(fig2_check)
+if (max(abs(fig2_check$difference)) > 1e-5) {
+  warning("기존 DID 계수와 차이가 있습니다. 이 그림을 동일 모형의 결과로 보고하지 마세요.")
+}
+
+# 6B. 주택 특성 및 구·군 효과만 제거 ---------------------------
+# 전체 잔차를 그리면 DID의 관심 효과까지 제거됩니다.
+# 여기서는 면적·층·연령·구군 효과만 빼고, 공통 시간효과와
+# 처치×사후 월별 효과, 설명되지 않은 변동은 남깁니다.
+# 같은 상수를 모든 관측치에 더하여 전체 평균 로그가격 수준을 유지합니다.
+fig2_x <- c("ln_area", "floor", "age", "age2")
+fig2_beta <- coef(fig2_model)[fig2_x]
+if (anyNA(fig2_beta)) stop("주택 특성 계수가 공선성으로 제외되었습니다.")
+fig2_district_fe <- fixef(fig2_model)[["district"]]
+fig2_nuisance <- as.numeric(as.matrix(fig2_b_data[fig2_x]) %*% fig2_beta) +
+  unname(fig2_district_fe[as.character(fig2_b_data$district)])
+stopifnot(all(is.finite(fig2_nuisance)))
+fig2_b_data$adjusted_ln_price <- fig2_b_data$ln_price -
+  fig2_nuisance + mean(fig2_nuisance)
+
+# 6. 국소선형회귀 함수 -----------------------------------------
+# 각 평가점 x0에서 다음 가중회귀의 절편을 추정:
+# price = a + b × (relative_day - x0) + error
+#
+# 삼각형 커널:
+# weight = max(1 - |relative_day - x0| / bandwidth, 0)
+#
+# 동일 날짜의 거래를 먼저 묶되 거래 수를 가중치에 반영하여,
+# 개별 거래에 가중회귀를 적용한 것과 같은 적합값을 계산함.
+
+fig2_local_linear <- function(
+    data,
+    x_var,
+    y_var,
+    grid,
+    bandwidth = 60,
+    min_observations = 20L
+) {
+
+  stopifnot(
+    bandwidth > 0,
+    min_observations >= 2L
+  )
+
+  daily <- data.frame(
+    x = data[[x_var]],
+    y = data[[y_var]]
+  ) |>
+    filter(is.finite(x), is.finite(y)) |>
+    group_by(x) |>
+    summarise(
+      n_transactions = n(),
+      mean_y = mean(y),
+      .groups = "drop"
+    )
+
+  fitted_values <- rep(NA_real_, length(grid))
+  local_counts <- integer(length(grid))
+
+  for (j in seq_along(grid)) {
+
+    x0 <- grid[j]
+    dx <- daily$x - x0
+
+    use <- abs(dx) < bandwidth
+
+    local_counts[j] <- sum(
+      daily$n_transactions[use]
+    )
+
+    if (
+      local_counts[j] < min_observations ||
+      sum(use) < 2L
+    ) {
+      next
+    }
+
+    local_dx <- dx[use]
+    local_y <- daily$mean_y[use]
+
+    weights <- (
+      1 - abs(local_dx) / bandwidth
+    ) * daily$n_transactions[use]
+
+    fit <- lm.wfit(
+      x = cbind(
+        intercept = 1,
+        centered_day = local_dx
+      ),
+      y = local_y,
+      w = weights
+    )
+
+    if (
+      fit$rank == 2L &&
+      is.finite(fit$coefficients[1L])
+    ) {
+      fitted_values[j] <- unname(fit$coefficients[1L])
+    }
+  }
+
+  data.frame(
+    x = grid,
+    fitted = fitted_values,
+    local_transactions = local_counts
+  )
+}
+
+
+# 7. 집단별·사고 전후별 곡선 추정 -------------------------------
+
+fig2_b_list <- list()
+
+for (g in fig2_b_groups) {
+  for (p in c(0L, 1L)) {
+
+    local_data <- fig2_b_data |>
+      filter(
+        group == g,
+        post == p
+      )
+
+    stopifnot(nrow(local_data) > 0L)
+
+    # 각 집단·기간에서 실제 관측된 범위 안에서만 추정
+    day_grid <- seq(
+      min(local_data$relative_day),
+      max(local_data$relative_day),
+      by = 1
+    )
+
+    key <- paste(g, p, sep = "_")
+
+    fig2_b_list[[key]] <- fig2_local_linear(
+      data = local_data,
+      x_var = "relative_day",
+      y_var = "adjusted_ln_price",
+      grid = day_grid,
+      bandwidth = fig2_b_bandwidth,
+      min_observations = fig2_b_min_observations
+    ) |>
+      mutate(
+        group = g,
+        post = p
+      )
+  }
+}
+
+fig2_b_curve <- bind_rows(fig2_b_list) |>
+  group_by(group, post) |>
+  arrange(x, .by_group = TRUE) |>
+  mutate(
+    segment = cumsum(!is.finite(fitted))
+  ) |>
+  ungroup()
+
+cat("\nPanel B 평활화 지점 점검\n")
+
+print(
+  fig2_b_curve |>
+    group_by(group, post) |>
+    summarise(
+      grid_points = n(),
+      displayed_points = sum(is.finite(fitted)),
+      omitted_points = sum(!is.finite(fitted)),
+      .groups = "drop"
+    ),
+  width = Inf
+)
+
+
+# 8. Panel B 그래프 --------------------------------------------
+
+fig2_panel_b <- ggplot(
+  filter(fig2_b_curve, is.finite(fitted)),
+  aes(
+    x = x,
+    y = fitted,
+    color = group,
+    linetype = group,
+
+    # 사고 이전·이후 및 추정 불가 구간을 연결하지 않음
+    group = interaction(group, post, segment)
+  )
+) +
+  geom_line(linewidth = 0.9) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dotted",
+    color = "gray45"
+  ) +
+  scale_color_manual(
+    values = c(
+      "처치: 20km 이내" = "#D73027",
+      "통제: 25km 이상" = "#2463D3"
+    ),
+    breaks = fig2_b_groups
+  ) +
+  scale_linetype_manual(
+    values = c(
+      "처치: 20km 이내" = "solid",
+      "통제: 25km 이상" = "dashed"
+    ),
+    breaks = fig2_b_groups
+  ) +
+  scale_x_continuous(
+    breaks = c(-365, -180, 0, 180, 365),
+    limits = c(-365, 365)
+  ) +
+  scale_y_continuous(
+    labels = function(x) {
+      format(
+        x,
+        big.mark = ",",
+        scientific = FALSE,
+        trim = TRUE
+      )
+    }
+  ) +
+  labs(
+    title = "사고 전후 주택 특성·지역 차이를 조정한 가격 추세",
+    x = "2011년 3월 11일 기준 상대적 일수",
+    y = "조정 로그 거래가격",
+    color = NULL,
+    linetype = NULL,
+    caption = paste0(
+  "분석기간: 2010.03.11. ~ 2012.03.10.\n",
+  "국소선형회귀: 삼각형 커널, 대역폭 ",
+  fig2_b_bandwidth, "일.\n",
+  "각 집단의 사고 이전과 이후를 별도로 평활화함.\n",
+  "면적·층·경과연수·경과연수 제곱·구군 효과 조정."
+)
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    plot.caption = element_text(hjust = 0)
+  )
+
+print(fig2_panel_b)
+
+# 9. 월별 DID 계수 그림: 실증분석 결과를 직접 보여주는 그림 ------
+# 구간은 fixest의 단지 군집 표준오차 및 소표본 보정을 따릅니다.
+fig2_ci <- confint(fig2_model, level = 0.95)
+fig2_effects <- data.frame(
+  period = names(fig2_expected),
+  estimate = unname(coef(fig2_model)[fig2_terms]),
+  low = fig2_ci[fig2_terms, 1],
+  high = fig2_ci[fig2_terms, 2]
+) |>
+  mutate(
+    effect_pct = 100 * expm1(estimate),
+    lower_pct = 100 * expm1(low),
+    upper_pct = 100 * expm1(high),
+    label = case_when(
+      period == "2011-03" ~ "2011-03\n11~31일",
+      period == "2012-03" ~ "2012-03\n1~10일",
+      TRUE ~ period
+    ),
+    label = factor(label, levels = label)
+  )
+
+fig2_did_plot <- ggplot(fig2_effects, aes(x = label, y = effect_pct)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+  geom_errorbar(aes(ymin = lower_pct, ymax = upper_pct),
+                width = 0.15, color = "#2463D3") +
+  geom_point(size = 2.4, color = "#2463D3") +
+  labs(
+    title = "후쿠시마 사고 이후 월별 상대가격 효과",
+    subtitle = "처치: 20km 이내 / 통제: 25km 이상",
+    x = NULL, y = "월별 DID 효과(%)",
+    caption = paste0(
+      "점: 100 × [exp(계수) − 1]. 막대: 95% 신뢰구간. 표준오차: 아파트 단지 군집.\n",
+      "사고 이전 전체 기간의 조건부 집단 차이 대비 사후 월별 변화.\n",
+      "사전 계수를 추정하지 않으므로 평행추세 검정용 이벤트스터디가 아님."
+    )
+  ) +
+  theme_classic(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        plot.caption = element_text(hjust = 0))
+print(fig2_did_plot)
+
+# 그림과 표 저장
+ggsave(file.path(figure_dir, "fig2_adjusted_price_trends.png"), fig2_panel_b,
+       width = 9, height = 6, dpi = 200)
+ggsave(file.path(figure_dir, "monthly_did_effects.png"), fig2_did_plot,
+       width = 10, height = 6, dpi = 200)
+write.csv(fig2_check, file.path(output_dir, "did_coefficient_check.csv"), row.names = FALSE,
+          fileEncoding = "UTF-8")
+write.csv(fig2_effects, file.path(output_dir, "monthly_did_effects.csv"), row.names = FALSE,
+          fileEncoding = "UTF-8")
+```

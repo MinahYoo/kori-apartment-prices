@@ -1,0 +1,81 @@
+---
+title: "부록 F. 위약검정"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# 자료 준비
+```{r prep}
+source("../R/common.R")
+source("../R/period_did.R")
+
+raw <- read_trades()
+
+# 1년 창: 2010-03-11 ~ 2012-03-10
+y1_all <- make_sample(raw, as.Date("2010-03-11"), as.Date("2012-03-10")) |>
+  ex_periods()                                   # 20~25km 포함 (94,599)
+
+y1_base <- y1_all |>
+  keep_groups() |>
+  mutate(early = treat * early_p, late = treat * late_p)   # 기준 표본 (65,881)
+
+cat("전체:", nrow(y1_all), "/ 기준 표본:", nrow(y1_base), "\n")
+```
+
+# 1. 플라시보
+```{r placebo}
+# (a) 가짜 시점: 사고 이전 거래만 (2010-03-11 ~ 2011-03-10), 가짜 사고일 2010-09-11
+#     직후 2010-09-11 ~ 12-31 / 이후 2011-01-01 ~ 03-10
+pl_time_data <- y1_base |>
+  filter(contract_date < event_date) |>
+  mutate(
+    fpost  = as.integer(contract_date >= as.Date("2010-09-11")),
+    fearly = treat * as.integer(contract_date >= as.Date("2010-09-11") &
+                                  contract_date <= as.Date("2010-12-31")),
+    flate  = treat * as.integer(contract_date >= as.Date("2011-01-01"))
+  )
+
+pl_time <- ex_fit(pl_time_data, c("treat", "fpost"), c("fearly", "flate"),
+                  "가짜 시점 (2010-09-11)")
+
+# (b) 가짜 거리: 실제 처치집단 제외, 25~35km(가짜 처치) vs 35km 초과(가짜 통제)
+pl_dist_data <- y1_all |>
+  filter(dist_km >= 25) |>
+  mutate(
+    ftreat = as.integer(dist_km <= 35),
+    fearly = ftreat * early_p,
+    flate  = ftreat * late_p
+  )
+
+cat("\n가짜 거리 표본\n")
+print(pl_dist_data |> count(ftreat))
+
+# 35km 초과 구간의 사하구 비중 (본문: 10,028 / 14,513 = 69.1%)
+print(
+  pl_dist_data |>
+    filter(ftreat == 0) |>
+    count(district, sort = TRUE) |>
+    mutate(share_pct = round(100 * n / sum(n), 1))
+)
+
+pl_dist <- ex_fit(pl_dist_data, c("ftreat", "post"), c("fearly", "flate"),
+                  "가짜 거리 (25~35 vs 35km 초과)")
+
+# (c) 참고: 통제 25~35km로 한정
+pl_c2535 <- ex_fit(
+  y1_base |> filter(treat == 1 | dist_km <= 35),
+  c("treat", "post"), c("early", "late"), "참고: 통제 25~35km로 한정"
+)
+
+cat("\n플라시보 결과\n")
+ex_print(bind_rows(pl_time$table, pl_dist$table, pl_c2535$table))
+
+cat("\n직후 = 이후 검정\n")
+print(bind_rows(
+  ex_diff(pl_dist$model, "fearly", "flate"),
+  ex_diff(pl_c2535$model, "early", "late")
+), row.names = FALSE)
+```

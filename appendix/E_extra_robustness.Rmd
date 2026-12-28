@@ -1,0 +1,142 @@
+---
+title: "부록 E. 추가 강건성 분석"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# 자료 준비
+```{r prep}
+source("../R/common.R")
+source("../R/period_did.R")
+
+raw <- read_trades()
+
+# 1년 창: 2010-03-11 ~ 2012-03-10
+y1_all <- make_sample(raw, as.Date("2010-03-11"), as.Date("2012-03-10")) |>
+  ex_periods()                                   # 20~25km 포함 (94,599)
+
+y1_base <- y1_all |>
+  keep_groups() |>
+  mutate(early = treat * early_p, late = treat * late_p)   # 기준 표본 (65,881)
+
+cat("전체:", nrow(y1_all), "/ 기준 표본:", nrow(y1_base), "\n")
+```
+
+# 1. 기준 모형
+```{r base}
+ex_base <- ex_fit(y1_base, c("treat", "post"), c("early", "late"), "기준 모형")
+```
+
+# 2. (가) 처치·통제 정의
+```{r groups}
+# (가-1) 거리 구간: 0~15 / 15~20 / 20~25km, 통제 25km 이상, 한 회귀에서 동시 추정
+bin_data <- y1_all |>
+  mutate(
+    g15   = as.integer(dist_km <= 15),
+    g1520 = as.integer(dist_km > 15 & dist_km <= 20),
+    g2025 = as.integer(dist_km > 20 & dist_km < 25),
+    e15 = g15 * early_p,     l15 = g15 * late_p,
+    e1520 = g1520 * early_p, l1520 = g1520 * late_p,
+    e2025 = g2025 * early_p, l2025 = g2025 * late_p
+  )
+
+ex_bins <- ex_fit(
+  bin_data, c("g15", "g1520", "g2025", "post"),
+  c("e15", "l15", "e1520", "l1520", "e2025", "l2025"),
+  "거리 구간 (통제 25km 이상)"
+)
+
+cat("\n구간 간 직후 효과 차이\n")
+print(bind_rows(
+  ex_diff(ex_bins$model, "e15", "e1520"),
+  ex_diff(ex_bins$model, "e1520", "e2025"),
+  ex_diff(ex_bins$model, "e15", "e2025")
+), row.names = FALSE)
+
+# (가-2) 3집단: 0~20 / 20~25km, 통제 25km 이상 (본문 서술 p = 0.454)
+g3_data <- y1_all |>
+  mutate(
+    g20   = as.integer(dist_km <= 20),
+    g2025 = as.integer(dist_km > 20 & dist_km < 25),
+    e20 = g20 * early_p,     l20 = g20 * late_p,
+    e2025 = g2025 * early_p, l2025 = g2025 * late_p
+  )
+
+ex_g3 <- ex_fit(g3_data, c("g20", "g2025", "post"),
+                c("e20", "l20", "e2025", "l2025"), "3집단 (0~20 / 20~25)")
+print(ex_diff(ex_g3$model, "e20", "e2025"), row.names = FALSE)
+
+# (가-3) 통제 25~35km로 한정
+ex_c2535 <- ex_fit(
+  y1_base |> filter(treat == 1 | dist_km <= 35),
+  c("treat", "post"), c("early", "late"), "통제 25~35km로 한정"
+)
+
+# (가-4) 통제 20km 초과 전체 (20~25km 포함)
+ex_c20 <- ex_fit(
+  y1_all |>
+    mutate(treat = as.integer(dist_km <= 20),
+           early = treat * early_p, late = treat * late_p),
+  c("treat", "post"), c("early", "late"), "통제 20km 초과 전체"
+)
+```
+
+# 3. (나) 시간 통제
+```{r time}
+ctrl_house <- "ln_area + floor + age + age_sq"
+
+# (나-1) 2011년 3월 제외: 직후 = 2011-04-01 ~ 06-30
+ex_nomar <- ex_fit(y1_base |> filter(event_month != 0L),
+                   c("treat", "post"), c("early", "late"), "2011년 3월 제외")
+
+# (나-2~4) 시간추세 차수
+ex_tr0 <- ex_fit(y1_base, c("treat", "post"), c("early", "late"),
+                 "시간추세 없음", controls = ctrl_house)
+ex_tr1 <- ex_fit(y1_base, c("treat", "post"), c("early", "late"),
+                 "1차 시간추세", controls = paste(ctrl_house, "+ trend"))
+ex_tr2 <- ex_fit(y1_base, c("treat", "post"), c("early", "late"),
+                 "2차 시간추세", controls = paste(ctrl_house, "+ trend + trend_sq"))
+
+# (나-5) 구·군 + 연월 고정효과 (연월 FE가 시간추세·월·연도 FE를 대체)
+ex_ym <- ex_fit(y1_base, c("treat", "post"), c("early", "late"),
+                "구·군 + 연월 FE", fe = "district + year_month",
+                controls = ctrl_house)
+```
+
+# 4. (다) 고정효과와 표준오차
+```{r fe_se}
+# (다-1) 연도 고정효과만
+ex_year <- ex_fit(y1_base, c("treat", "post"), c("early", "late"),
+                  "연도 FE만", fe = "contract_year")
+
+# (다-2) 단지 + 월 + 연도 FE (treat는 단지 FE에 흡수)
+# 관측치 1건뿐인 단지(250건)는 fixest가 자동 제외 -> 65,631
+ex_apt <- ex_fit(y1_base, "post", c("early", "late"),
+                 "단지 + 월 + 연도 FE", fe = "apt_id + contract_month + contract_year")
+
+# (다-3) 단지 + 연월 FE
+ex_apt_ym <- ex_fit(y1_base, "post", c("early", "late"),
+                    "단지 + 연월 FE", fe = "apt_id + year_month",
+                    controls = ctrl_house)
+
+# (다-4) 단지·연월 이원 군집 표준오차
+ex_2way <- ex_fit(y1_base, c("treat", "post"), c("early", "late"),
+                  "단지·연월 이원 군집", cl = ~ apt_id + year_month)
+```
+
+# 5. 표 E 모음
+```{r table}
+ex_all <- bind_rows(
+  ex_base$table,
+  ex_bins$table, ex_c2535$table, ex_c20$table,
+  ex_nomar$table, ex_tr0$table, ex_tr1$table, ex_tr2$table, ex_ym$table,
+  ex_year$table, ex_apt$table, ex_apt_ym$table, ex_2way$table
+)
+ex_print(ex_all)
+
+cat("\n참고: 3집단 모형\n")
+ex_print(ex_g3$table)
+```

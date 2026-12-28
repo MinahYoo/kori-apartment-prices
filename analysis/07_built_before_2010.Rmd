@@ -1,0 +1,459 @@
+---
+title: "표 8. 2009년 이하 건축 아파트 표본"
+author: "정승원"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+# ============================================================
+# 2009년 이하 건축 아파트: 사고 전후 1년 평균·월별 DID
+# 기본 월별 DID에 건축연도 <= 2009 조건만 추가
+# 분석기간·거리·설명변수·고정효과·군집화 방식은 유지
+# b09_ 접두사를 사용하여 기본 분석의 t4_ 객체를 보존
+#
+# 처치집단: 고리원전 20km 이내
+# 통제집단: 고리원전 25km 이상
+# 제외지역: 20km 초과~25km 미만
+#
+# 사고 이전: 2010-03-11 ~ 2011-03-10
+# 사고 이후: 2011-03-11 ~ 2012-03-10
+# 2011년 3월 포함
+#
+# 고정효과: 구·군 + 계약월 + 계약연도
+# 표준오차: 아파트 단지별 군집화
+# ============================================================
+
+library(readxl)
+library(dplyr)
+library(fixest)
+source("../R/common.R")
+
+
+# 1. 자료 불러오기 -------------------------------
+
+b09_path <- data_path
+cat("사용한 엑셀 파일:", b09_path, "\n")
+
+b09_raw <- read_excel(
+  b09_path,
+  sheet = "통합자료",
+  range = cell_cols("A:T")
+)
+
+
+# 2. 필수 변수·숫자형 정리 및 중복 점검 -------------------------
+
+b09_numeric <- c(
+  "dist_km", "price", "exarea_m2", "floor", "built_year",
+  "contract_year", "contract_month", "contract_day"
+)
+
+b09_key <- c(
+  "address", "address_road", "apt_name",
+  "contract_year", "contract_month", "contract_day",
+  "exarea_m2", "floor", "price", "built_year"
+)
+
+b09_required <- unique(c(b09_numeric, b09_key, "district", "apt_id"))
+b09_missing <- setdiff(b09_required, names(b09_raw))
+
+if (length(b09_missing) > 0L) {
+  stop("필수 변수 누락: ", paste(b09_missing, collapse = ", "))
+}
+
+b09_raw <- b09_raw |>
+  mutate(
+    across(
+      all_of(b09_numeric),
+      ~ suppressWarnings(
+        as.numeric(gsub(",", "", as.character(.x)))
+      )
+    ),
+    district = trimws(as.character(district)),
+    apt_id = trimws(as.character(apt_id))
+  )
+
+b09_duplicates <- sum(
+  duplicated(as.data.frame(b09_raw[b09_key]))
+)
+
+cat("원자료 거래 수:", nrow(b09_raw), "\n")
+cat("핵심 거래정보 중복 행:", b09_duplicates, "\n")
+
+stopifnot(b09_duplicates == 0L)
+
+
+# 3. 사고 전후 1년 분석 표본 구성 ------------------------------
+
+b09_start <- as.Date("2010-03-11")
+b09_event <- as.Date("2011-03-11")
+b09_end <- as.Date("2012-03-10")
+b09_built_cutoff <- 2009L
+
+b09_busan <- c(
+  "중구", "서구", "동구", "영도구",
+  "부산진구", "동래구", "남구", "북구",
+  "해운대구", "사하구", "금정구", "강서구",
+  "연제구", "수영구", "사상구", "기장군"
+)
+
+b09_candidate <- b09_raw |>
+  mutate(
+    contract_date = as.Date(
+      sprintf(
+        "%04d-%02d-%02d",
+        as.integer(contract_year),
+        as.integer(contract_month),
+        as.integer(contract_day)
+      ),
+      format = "%Y-%m-%d"
+    ),
+    age = contract_year - built_year
+  ) |>
+  filter(
+    district %in% b09_busan,
+    between(contract_date, b09_start, b09_end),
+    is.finite(dist_km),
+    dist_km >= 0,
+    dist_km <= 20 | dist_km >= 25
+  )
+
+b09_25_valid <- b09_candidate |>
+  filter(
+    is.finite(price), price > 0,
+    is.finite(exarea_m2), exarea_m2 > 0,
+    is.finite(floor),
+    is.finite(age), age >= 0,
+    !is.na(apt_id), apt_id != ""
+  ) |>
+  mutate(
+    year_month = format(contract_date, "%Y-%m"),
+    treat = as.integer(dist_km <= 20),
+    post = as.integer(contract_date >= b09_event),
+    did = treat * post,
+    ln_price = log(price),
+    ln_area = log(exarea_m2),
+    age_sq = age^2,
+    trend = as.numeric(contract_date - b09_start) / 365.25,
+    trend_sq = trend^2,
+    trend_cu = trend^3
+  )
+
+# 기존 모형과 동일한 유효성 조건 적용 후, 사전·사후 모두에 같은 기준 적용.
+# 건축연도는 거래행에 기록된 값을 사용하며 임의로 대체하지 않음.
+b09_25_data <- b09_25_valid |>
+  filter(is.finite(built_year), built_year <= b09_built_cutoff)
+
+cat("건축연도 제한: ", b09_built_cutoff, "년 이하\n", sep = "")
+cat(
+  "사고 이전:",
+  format(b09_start), "~", format(b09_event - 1L), "\n"
+)
+cat(
+  "사고 이후:",
+  format(b09_event), "~", format(b09_end), "\n"
+)
+cat("기간·지역·거리 제한 후:", nrow(b09_candidate), "\n")
+cat(
+  "유효성 점검으로 제외:",
+  nrow(b09_candidate) - nrow(b09_25_valid), "\n"
+)
+cat("건축연도 제한 전 유효 거래 수:", nrow(b09_25_valid), "\n")
+cat("건축연도 제한으로 제외:",
+    nrow(b09_25_valid) - nrow(b09_25_data), "\n")
+cat("최종 분석 거래 수:", nrow(b09_25_data), "\n")
+cat(
+  "통제집단에 포함된 정확히 25km 거래 수:",
+  sum(b09_25_data$dist_km == 25), "\n"
+)
+
+stopifnot(
+  nrow(b09_25_data) > 0L,
+  all(is.finite(b09_25_data$built_year)),
+  all(b09_25_data$built_year <= b09_built_cutoff),
+  all(b09_25_data$dist_km[b09_25_data$treat == 1L] <= 20),
+  all(b09_25_data$dist_km[b09_25_data$treat == 0L] >= 25)
+)
+
+
+# 4. 표본 구성 확인 -------------------------------------------
+
+b09_25_summary <- b09_25_data |>
+  mutate(
+    group = if_else(
+      treat == 1L,
+      "처치: 20km 이내",
+      "통제: 25km 이상"
+    ),
+    period = if_else(
+      post == 0L,
+      "사고 이전",
+      "사고 이후"
+    )
+  ) |>
+  group_by(group, period) |>
+  summarise(
+    transactions = n(),
+    apartments = n_distinct(apt_id),
+    mean_price = mean(price),
+    mean_area = mean(exarea_m2),
+    mean_age = mean(age),
+    min_built_year = min(built_year),
+    max_built_year = max(built_year),
+    min_distance = min(dist_km),
+    max_distance = max(dist_km),
+    .groups = "drop"
+  )
+
+print(b09_25_summary, n = Inf, width = Inf)
+
+print(
+  count(b09_25_data, district, treat, name = "transactions"),
+  n = Inf
+)
+
+b09_25_cells <- with(
+  b09_25_data,
+  table(
+    treat = factor(treat, levels = 0:1),
+    post = factor(post, levels = 0:1)
+  )
+)
+
+print(b09_25_cells)
+stopifnot(all(b09_25_cells > 0L))
+
+
+# 5. 사고 이후 월별 DID 항 생성 -------------------------------
+# 2011년 3월 항: 3월 11~31일
+# 2012년 3월 항: 3월 1~10일
+
+b09_post_months <- format(
+  seq(
+    as.Date(format(b09_event, "%Y-%m-01")),
+    as.Date(format(b09_end, "%Y-%m-01")),
+    by = "month"
+  ),
+  "%Y-%m"
+)
+
+b09_month_terms <- paste0(
+  "did_m",
+  gsub("-", "", b09_post_months)
+)
+
+for (j in seq_along(b09_post_months)) {
+  ym <- b09_post_months[[j]]
+
+  in_post_month <-
+    b09_25_data$post == 1L &
+    b09_25_data$year_month == ym
+
+  if (!all(0:1 %in% b09_25_data$treat[in_post_month])) {
+    stop("사고 이후 처치 또는 통제 거래가 없는 월: ", ym)
+  }
+
+  b09_25_data[[b09_month_terms[[j]]]] <- as.integer(
+    b09_25_data$treat == 1L & in_post_month
+  )
+}
+
+stopifnot(
+  all(
+    rowSums(as.data.frame(b09_25_data[b09_month_terms])) ==
+      b09_25_data$did
+  )
+)
+
+b09_25_monthly_sample <- b09_25_data |>
+  count(year_month, post, treat, name = "transactions") |>
+  arrange(year_month, post, treat)
+
+print(b09_25_monthly_sample, n = Inf)
+
+
+# 6. 평균·월별 DID 추정 ---------------------------------------
+# treat가 구·군 고정효과에 흡수되면 단독항 제외
+
+b09_make_formula <- function(data, effect_terms) {
+
+  district_check <- data |>
+    group_by(district) |>
+    summarise(
+      n_treat_values = n_distinct(treat),
+      .groups = "drop"
+    )
+
+  treat_absorbed <- all(
+    district_check$n_treat_values == 1L
+  )
+
+  terms <- c(
+    if (!treat_absorbed) "treat",
+    "post",
+    effect_terms,
+    "ln_area", "floor", "age", "age_sq",
+    "trend", "trend_sq", "trend_cu"
+  )
+
+  as.formula(
+    paste0(
+      "ln_price ~ ",
+      paste(terms, collapse = " + "),
+      " | district + contract_month + contract_year"
+    )
+  )
+}
+
+b09_25_avg <- feols(
+  b09_make_formula(b09_25_data, "did"),
+  data = b09_25_data,
+  vcov = ~apt_id
+)
+
+b09_25_monthly <- feols(
+  b09_make_formula(b09_25_data, b09_month_terms),
+  data = b09_25_data,
+  vcov = ~apt_id
+)
+
+stopifnot(
+  nobs(b09_25_avg) == nrow(b09_25_data),
+  nobs(b09_25_monthly) == nrow(b09_25_data)
+)
+
+
+# 7. 회귀표 ---------------------------------------------------
+
+b09_period_labels <- b09_post_months
+
+b09_period_labels[1L] <- "2011-03-11~2011-03-31"
+
+b09_period_labels[length(b09_period_labels)] <-
+  "2012-03-01~2012-03-10"
+
+b09_dict <- c(
+  treat = "처치: 20km 이내",
+  post = "사고 이후",
+  did = "처치 × 사고 이후",
+  ln_area = "로그 전용면적",
+  floor = "층수",
+  age = "경과연수",
+  age_sq = "경과연수 제곱",
+  trend = "시간추세",
+  trend_sq = "시간추세 제곱",
+  trend_cu = "시간추세 세제곱",
+  district = "구·군",
+  contract_month = "계약월",
+  contract_year = "계약연도",
+  setNames(
+    paste0("처치 × ", b09_period_labels),
+    b09_month_terms
+  )
+)
+
+print(
+  etable(
+    b09_25_avg,
+    b09_25_monthly,
+    headers = c(
+      "2009년 이하 건축: 단기 평균",
+      "2009년 이하 건축: 사후 월별"
+    ),
+    dict = b09_dict,
+    signif.code = c(
+      "***" = 0.01,
+      "**" = 0.05,
+      "*" = 0.10
+    )
+  )
+)
+
+
+# 8. 가격효과(%)와 95% 신뢰구간 -------------------------------
+
+b09_extract <- function(model, label, terms, periods) {
+
+  stopifnot(length(terms) == length(periods))
+
+  missing_terms <- setdiff(terms, names(coef(model)))
+
+  if (length(missing_terms) > 0L) {
+    stop(
+      "추정되지 않은 DID 항: ",
+      paste(missing_terms, collapse = ", ")
+    )
+  }
+
+  ct <- coeftable(model)
+  ci <- confint(model, parm = terms, level = 0.95)
+  beta <- unname(coef(model)[terms])
+
+  data.frame(
+    model = label,
+    period = periods,
+    observations = nobs(model),
+    coefficient = beta,
+    std_error = unname(ct[terms, 2]),
+    p_value = unname(ct[terms, 4]),
+    effect_pct = 100 * expm1(beta),
+    lower_95_pct = 100 * expm1(ci[terms, 1]),
+    upper_95_pct = 100 * expm1(ci[terms, 2]),
+    row.names = NULL
+  )
+}
+
+b09_post_label <- paste(b09_event, b09_end, sep = "~")
+
+b09_25_results <- bind_rows(
+  b09_extract(
+    b09_25_avg,
+    "단기 평균 DID",
+    "did",
+    b09_post_label
+  ),
+  b09_extract(
+    b09_25_monthly,
+    "월별 DID",
+    b09_month_terms,
+    b09_period_labels
+  )
+)
+
+cat("\n2009년 이하 건축 / 통제 25km 이상: 평균·월별 가격효과\n")
+print(b09_25_results, row.names = FALSE)
+
+
+# 9. 자동 제외 변수와 관측치 확인 ------------------------------
+
+print(
+  list(
+    average = b09_25_avg$collin.var,
+    monthly = b09_25_monthly$collin.var
+  )
+)
+
+print(
+  data.frame(
+    model = c("단기 평균 DID", "월별 DID"),
+    observations = c(
+      nobs(b09_25_avg),
+      nobs(b09_25_monthly)
+    )
+  ),
+  row.names = FALSE
+)
+
+# 이번 표본과 추정 결과를 CSV로 저장 (원본 엑셀은 변경하지 않음)
+b09_output_dir <- output_dir
+write.csv(b09_25_results,
+          file.path(b09_output_dir, "monthly_did_built2009_results.csv"),
+          row.names = FALSE, fileEncoding = "UTF-8")
+write.csv(b09_25_summary,
+          file.path(b09_output_dir, "monthly_did_built2009_sample.csv"),
+          row.names = FALSE, fileEncoding = "UTF-8")
+```
